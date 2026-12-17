@@ -339,7 +339,11 @@ fun GameDetailScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Column {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                ) {
                                     Text(p.name, style = MaterialTheme.typography.titleSmall)
                                     p.capturedAtMillis?.let {
                                         Text("チーム捕獲: ${formatClockTime(it)}", style = MaterialTheme.typography.bodySmall)
@@ -348,6 +352,82 @@ fun GameDetailScreen(
                                 RoleBadge(role = p.role, isCaptured = p.isCaptured)
                             }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                        }
+
+                        if (game.completedMissions.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "達成ミッション (${game.completedMissions.size}件)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                            items(game.completedMissions, key = { it.id }) { m ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(m.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                        Text(m.completedAtMillis?.let(::formatClockTime) ?: "", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    Text(
+                                        text = listOfNotNull(
+                                            m.teamName,
+                                            m.completedByPlayerName?.let { "達成: $it" },
+                                            "報酬: ${m.rewardType.titleJa}",
+                                        ).joinToString(" • "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                            }
+                        }
+
+                        if (game.earnedRewards.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "獲得・使用報酬 (${game.earnedRewards.size}件)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                            items(game.earnedRewards, key = { it.id }) { r ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                        Text(r.title, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            text = listOfNotNull(
+                                                r.teamName,
+                                                "獲得: ${r.sourceMissionTitle}",
+                                                r.lastUsedByPlayerName?.let { "使用: $it" },
+                                            ).joinToString(" • "),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Text(
+                                        text = if (r.remainingUses > 0) "未使用" else "使用済み",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                            }
                         }
                     }
                 }

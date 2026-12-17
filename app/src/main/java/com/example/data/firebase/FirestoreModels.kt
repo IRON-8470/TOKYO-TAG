@@ -13,17 +13,24 @@ import com.example.domain.model.LocationPublishMethod
 import com.example.domain.model.LocationRuleConfig
 import com.example.domain.model.MAX_TEAM_COUNT
 import com.example.domain.model.MIN_TEAM_COUNT
+import com.example.domain.model.MissionItem
 import com.example.domain.model.MissionRuleConfig
 import com.example.domain.model.MissionSelectionMethod
+import com.example.domain.model.MissionStatus
+import com.example.domain.model.MissionType
 import com.example.domain.model.PlayerParticipant
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.PublishedLocationSnapshot
 import com.example.domain.model.RemoteGameStatus
 import com.example.domain.model.RewardDrawMode
+import com.example.domain.model.RewardItem
+import com.example.domain.model.RewardStatus
+import com.example.domain.model.RewardType
 import com.example.domain.model.RoleAssignmentMode
 import com.example.domain.model.TeamFormationMode
 import com.example.domain.model.TransitRuleConfig
 import com.example.domain.model.WinnerSide
+import com.example.domain.model.computeNextPublishAtMillis
 import com.example.domain.model.reconcileTeamsPreservingAssignments
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
@@ -152,6 +159,12 @@ data class GameTeamDto(
     val captureRequestedAt: Timestamp? = null,
     val capturedConfirmedByUid: String? = null,
     val capturedAt: Timestamp? = null,
+    val captureRejectedByUid: String? = null,
+    val captureRejectedByName: String? = null,
+    val captureRejectedAt: Timestamp? = null,
+    val issuedMissionCount: Int = 0,
+    val oniRevealUntil: Timestamp? = null,
+    val lastEffectRewardId: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
@@ -163,6 +176,7 @@ data class GameTeamDto(
         "memberUids" to memberUids,
         "status" to status,
         "captureRequestStatus" to captureRequestStatus,
+        "issuedMissionCount" to issuedMissionCount,
         "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp(),
     )
@@ -186,6 +200,159 @@ data class GameTeamDto(
             captureRequestedByPlayerName = captureRequestedByName,
             captureRequestedAtMillis = captureRequestedAt?.toDate()?.time,
             captureConfirmedByPlayerId = capturedConfirmedByUid,
+            captureRejectedByPlayerId = captureRejectedByUid,
+            captureRejectedByPlayerName = captureRejectedByName,
+            captureRejectedAtMillis = captureRejectedAt?.toDate()?.time,
+            issuedMissionCount = issuedMissionCount.coerceAtLeast(0),
+            oniRevealedUntilMillis = oniRevealUntil?.toDate()?.time,
+        )
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class MissionTemplateDto(
+    val templateId: String = "",
+    val title: String = "",
+    val description: String = "",
+    val type: String = MissionType.STATION_ARRIVAL.name,
+    val targetStationName: String = "東京",
+    val targetMapX: Double = 0.72,
+    val targetMapY: Double = 0.52,
+    val rewardType: String = RewardType.SKIP_NEXT_LOCATION_PUBLISH.name,
+    val customRewardLabel: String? = null,
+    @get:PropertyName("isCustom")
+    @PropertyName("isCustom")
+    val isCustom: Boolean = false,
+) {
+    fun toDomainTemplate(index: Int = 0): MissionItem {
+        val safeId = templateId.ifBlank { "tpl_$index" }
+        return MissionItem(
+            id = safeId,
+            templateId = safeId,
+            title = title.ifBlank { "ミッション" },
+            description = description,
+            type = parseMissionTypeRaw(type),
+            targetStationName = targetStationName.ifBlank { "東京" },
+            targetMapX = targetMapX.toFloat().coerceIn(0f, 1f),
+            targetMapY = targetMapY.toFloat().coerceIn(0f, 1f),
+            rewardType = parseRewardTypeRaw(rewardType),
+            customRewardLabel = customRewardLabel,
+            status = MissionStatus.ACTIVE,
+            isCustom = isCustom,
+        )
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class TeamMissionDto(
+    @DocumentId val id: String = "",
+    val missionDocId: String = "",
+    val templateId: String = "",
+    val gameId: String = "",
+    val teamId: String = "",
+    val teamName: String = "",
+    val title: String = "",
+    val description: String = "",
+    val type: String = MissionType.STATION_ARRIVAL.name,
+    val targetStationName: String = "東京",
+    val targetMapX: Double = 0.72,
+    val targetMapY: Double = 0.52,
+    val rewardType: String = RewardType.SKIP_NEXT_LOCATION_PUBLISH.name,
+    val customRewardLabel: String? = null,
+    @get:PropertyName("isCustom")
+    @PropertyName("isCustom")
+    val isCustom: Boolean = false,
+    val status: String = MissionStatus.ACTIVE.name,
+    val issuedAt: Timestamp? = null,
+    val deadlineAt: Timestamp? = null,
+    val completedByUid: String? = null,
+    val completedByName: String? = null,
+    val completedAt: Timestamp? = null,
+    val proofPhotoUri: String? = null,
+    val rewardId: String? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+    fun toDomainMission(): MissionItem {
+        val docId = missionDocId.ifBlank { id }
+        val resolvedTemplateId = templateId.ifBlank { docId }
+        val issuedMs = issuedAt?.toDate()?.time ?: System.currentTimeMillis()
+        val deadlineMs = deadlineAt?.toDate()?.time ?: (issuedMs + 45 * 60_000L)
+        return MissionItem(
+            id = docId,
+            templateId = resolvedTemplateId,
+            teamId = teamId.ifBlank { null },
+            teamName = teamName.ifBlank { null },
+            title = title.ifBlank { "ミッション" },
+            description = description,
+            type = parseMissionTypeRaw(type),
+            targetStationName = targetStationName.ifBlank { "東京" },
+            targetMapX = targetMapX.toFloat().coerceIn(0f, 1f),
+            targetMapY = targetMapY.toFloat().coerceIn(0f, 1f),
+            rewardType = parseRewardTypeRaw(rewardType),
+            customRewardLabel = customRewardLabel,
+            issuedAtMillis = issuedMs,
+            deadlineMillis = deadlineMs,
+            status = parseMissionStatusRaw(status),
+            completedByPlayerId = completedByUid,
+            completedByPlayerName = completedByName,
+            completedAtMillis = completedAt?.toDate()?.time,
+            proofPhotoUri = proofPhotoUri,
+            rewardId = rewardId,
+            isCustom = isCustom,
+        )
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class TeamRewardDto(
+    @DocumentId val id: String = "",
+    val rewardId: String = "",
+    val gameId: String = "",
+    val teamId: String = "",
+    val teamName: String = "",
+    val sourceMissionDocId: String = "",
+    val sourceMissionTitle: String = "",
+    val type: String = RewardType.SKIP_NEXT_LOCATION_PUBLISH.name,
+    val title: String = "",
+    val description: String = "",
+    val remainingUses: Int = 1,
+    val maxUses: Int = 1,
+    val status: String = RewardStatus.AVAILABLE.name,
+    val grantedAt: Timestamp? = null,
+    val grantedByUid: String = "",
+    val lastUsedByUid: String? = null,
+    val lastUsedByName: String? = null,
+    val lastUsedAt: Timestamp? = null,
+    val effectUntil: Timestamp? = null,
+    val effectConsumed: Boolean = false,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+    fun toDomainReward(): RewardItem {
+        val docId = rewardId.ifBlank { id }
+        val parsedType = parseRewardTypeRaw(type)
+        val parsedStatus = enumValues<RewardStatus>().firstOrNull { it.name == status }
+            ?: if (remainingUses <= 0) RewardStatus.EXHAUSTED else RewardStatus.AVAILABLE
+        return RewardItem(
+            id = docId,
+            teamId = teamId.ifBlank { null },
+            teamName = teamName.ifBlank { null },
+            sourceMissionDocId = sourceMissionDocId.ifBlank { null },
+            type = parsedType,
+            title = title.ifBlank { parsedType.titleJa },
+            description = description.ifBlank { parsedType.descriptionJa },
+            remainingUses = remainingUses.coerceAtLeast(0),
+            maxUses = maxUses.coerceAtLeast(1),
+            grantedAtMillis = grantedAt?.toDate()?.time ?: System.currentTimeMillis(),
+            sourceMissionTitle = sourceMissionTitle.ifBlank { "ミッション達成報酬" },
+            status = parsedStatus,
+            effectUntilMillis = effectUntil?.toDate()?.time,
+            effectConsumed = effectConsumed,
+            lastUsedByPlayerId = lastUsedByUid,
+            lastUsedByPlayerName = lastUsedByName,
+            lastUsedAtMillis = lastUsedAt?.toDate()?.time,
         )
     }
 }
@@ -220,6 +387,7 @@ data class GameDto(
     val winnerSide: String? = null,
     val winningTeamIds: List<String> = emptyList(),
     val winningTeamNames: List<String> = emptyList(),
+    val missionTemplates: List<MissionTemplateDto> = emptyList(),
     val rules: Map<String, Any?> = emptyMap(),
 ) {
     fun toDomainRules(): GameRuleConfig {
@@ -290,6 +458,8 @@ data class GameDto(
         currentUserUid: String,
         members: List<GameMemberDto>,
         teams: List<GameTeamDto>,
+        teamMissions: List<TeamMissionDto> = emptyList(),
+        rewards: List<TeamRewardDto> = emptyList(),
     ): GameSession {
         val remoteStatus = RemoteGameStatus.fromRaw(status)
         val parsedRoleMode = enumValues<RoleAssignmentMode>().firstOrNull { it.name == roleAssignmentMode }
@@ -361,7 +531,28 @@ data class GameDto(
             null
         }
 
-        return GameSession(
+        val parsedTemplates = missionTemplates.mapIndexed { idx, tpl -> tpl.toDomainTemplate(idx) }
+        val domainMissions = teamMissions.map { it.toDomainMission() }
+        val domainActiveMissions = domainMissions
+            .filter { it.status == MissionStatus.ACTIVE }
+            .sortedBy { it.issuedAtMillis }
+        val domainCompletedMissions = domainMissions
+            .filter { it.status == MissionStatus.COMPLETED }
+            .sortedByDescending { it.completedAtMillis ?: 0L }
+        val domainRewards = rewards
+            .map { it.toDomainReward() }
+            .sortedByDescending { it.grantedAtMillis }
+
+        val currentUserTeamId = domainParticipants.firstOrNull { it.id == currentUserUid }?.teamId
+        val myTeamRevealUntil = currentUserTeamId?.let { tid ->
+            val teamDirect = domainTeams.firstOrNull { it.teamId == tid }?.oniRevealedUntilMillis
+            val rewardDirect = domainRewards
+                .filter { it.teamId == tid && it.type == RewardType.REVEAL_ONI_LOCATION_ONCE && !it.effectConsumed }
+                .maxOfOrNull { it.effectUntilMillis ?: 0L }
+            listOfNotNull(teamDirect, rewardDirect).maxOrNull()?.takeIf { it > 0L }
+        }
+
+        val base = GameSession(
             id = id,
             inviteCode = joinCode,
             title = gameName,
@@ -384,16 +575,19 @@ data class GameDto(
             rules = parsedRules,
             participants = domainParticipants,
             teams = domainTeams,
-            activeMissions = emptyList(),
-            completedMissions = emptyList(),
-            availableMissionPool = emptyList(),
-            earnedRewards = emptyList(),
+            activeMissions = domainActiveMissions,
+            completedMissions = domainCompletedMissions,
+            availableMissionPool = parsedTemplates,
+            earnedRewards = domainRewards,
             events = emptyList(),
             publishedSnapshots = emptyList(),
             currentUserId = currentUserUid,
             isDemoSession = false,
             nextPublishAtMillis = computedNextPublish,
+            oniRevealedUntilMillis = myTeamRevealUntil,
+            missionTemplates = parsedTemplates,
         )
+        return base.copy(nextPublishAtMillis = computeNextPublishAtMillis(base, currentUserUid))
     }
 }
 
@@ -554,6 +748,30 @@ fun parseRoleRaw(raw: String?): PlayerRole = when (raw?.uppercase()) {
     "ONI", "HUNTER" -> PlayerRole.ONI
     "RUNNER", "ESCAPER" -> PlayerRole.RUNNER
     else -> PlayerRole.RUNNER
+}
+
+fun parseMissionTypeRaw(raw: String?): MissionType =
+    enumValues<MissionType>().firstOrNull { it.name == raw } ?: MissionType.STATION_ARRIVAL
+
+fun parseMissionStatusRaw(raw: String?): MissionStatus =
+    enumValues<MissionStatus>().firstOrNull { it.name == raw } ?: MissionStatus.ACTIVE
+
+fun parseRewardTypeRaw(raw: String?): RewardType =
+    enumValues<RewardType>().firstOrNull { it.name == raw } ?: RewardType.SKIP_NEXT_LOCATION_PUBLISH
+
+fun MissionItem.toFirestoreTemplateMap(): Map<String, Any> = buildMap {
+    val safeId = templateId.ifBlank { id }.ifBlank { "tpl_${System.currentTimeMillis()}" }
+        .replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
+    put("templateId", safeId)
+    put("title", title.trim().ifBlank { "ミッション" }.take(80))
+    put("description", description.trim().take(300))
+    put("type", type.name)
+    put("targetStationName", targetStationName.trim().ifBlank { "東京" }.take(60))
+    put("targetMapX", targetMapX.toDouble().coerceIn(0.0, 1.0))
+    put("targetMapY", targetMapY.toDouble().coerceIn(0.0, 1.0))
+    put("rewardType", rewardType.name)
+    customRewardLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { put("customRewardLabel", it.take(80)) }
+    put("isCustom", isCustom)
 }
 
 fun GameRuleConfig.toFirestoreMap(): Map<String, Any> = mapOf(

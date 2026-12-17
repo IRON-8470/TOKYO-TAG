@@ -10,11 +10,18 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -32,12 +39,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.AddLocationAlt
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudOff
@@ -45,6 +56,7 @@ import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.FrontHand
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsOff
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -69,6 +81,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,16 +94,22 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.domain.model.GameStatus
+import com.example.domain.model.GameTeam
 import com.example.domain.model.MissionItem
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.RewardItem
+import com.example.domain.model.RewardType
 import com.example.domain.model.computeNextPublishAtMillis
 import com.example.domain.model.filterVisiblePublishedSnapshotsForOni
 import com.example.domain.model.formatDurationBetweenJa
@@ -103,10 +122,13 @@ import com.example.ui.components.TokyoTacticalMapCanvas
 import com.example.ui.components.formatClockTime
 import com.example.ui.components.formatCountdown
 import com.example.ui.map.MapCoordinate
+import com.example.ui.map.OsmNetworkMonitor
+import com.example.ui.theme.DeepNavy
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.OniRed
 import com.example.ui.theme.TacticalAmber
 import com.example.ui.theme.TransitTeal
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -119,6 +141,7 @@ fun ActiveGameScreen(
     val context = LocalContext.current
 
     var showMissionsSheet by remember { mutableStateOf(false) }
+    var missionsSheetInitialTab by remember { mutableIntStateOf(0) }
     var showRulesSheet by remember { mutableStateOf(false) }
     var showTeamSelectorSheet by remember { mutableStateOf(false) }
     var rewardToConfirm by remember { mutableStateOf<RewardItem?>(null) }
@@ -169,6 +192,16 @@ fun ActiveGameScreen(
         viewModel.updatePermissionFlags(hasFine || hasCoarse, hasNotif)
     }
 
+    LaunchedEffect(context) {
+        OsmNetworkMonitor.observeConnectivity(context).collect { online ->
+            viewModel.updateNetworkOnline(online)
+        }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshOnResume()
+    }
+
     LaunchedEffect(session?.id, session?.status, state.gpsStatus.hasLocationPermission) {
         when {
             session == null -> Unit
@@ -185,7 +218,11 @@ fun ActiveGameScreen(
         }
     }
 
-    BackHandler { showExitConfirm = true }
+    val pendingCapturePreview = session?.takeIf {
+        it.status == GameStatus.ACTIVE && it.currentUser?.role != PlayerRole.ONI
+    }?.pendingCaptureRequestForCurrentUserTeam
+
+    BackHandler(enabled = pendingCapturePreview == null) { showExitConfirm = true }
 
     if (state.isLoading) {
         Box(
@@ -249,7 +286,8 @@ fun ActiveGameScreen(
             }
         }
     }
-    val oniRevealed = (session.oniRevealedUntilMillis ?: 0L) > state.nowMillis
+    val oniRevealUntilMillis = session.effectiveOniRevealedUntilMillis(me?.teamId)
+    val oniRevealed = (oniRevealUntilMillis ?: 0L) > state.nowMillis
     val visiblePublishedSnapshots = if (isOni) filterVisiblePublishedSnapshotsForOni(session) else emptyList()
     val pendingCaptureTeamForMe = if (!isOni) session.pendingCaptureRequestForCurrentUserTeam else null
     val haptic = LocalHapticFeedback.current
@@ -269,8 +307,21 @@ fun ActiveGameScreen(
         me
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+    LaunchedEffect(pendingCaptureTeamForMe?.teamId) {
+        if (pendingCaptureTeamForMe != null) {
+            showMissionsSheet = false
+            showRulesSheet = false
+            showTeamSelectorSheet = false
+            rewardToConfirm = null
+            missionReportTarget = null
+            showExitConfirm = false
+            showAbortConfirm = false
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             // 屋外で瞬時に残り時間・役割・捕獲状況を判読できるクリーンなテーマ連動HUD
             Surface(
@@ -350,18 +401,26 @@ fun ActiveGameScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.Bottom,
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
                                 Text(
                                     text = "残り時間（終了 ${formatScheduleShortJst(session.endTimeMillis)}）",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     text = formatCountdown(remainingMillis),
                                     fontFamily = MonoFontFamily,
-                                    fontSize = 34.sp,
-                                    lineHeight = 36.sp,
+                                    fontSize = 30.sp,
+                                    lineHeight = 32.sp,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
                                     color = if (remainingMillis in 1..299_999L) OniRed else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.testTag("active_game_countdown"),
                                 )
@@ -385,6 +444,7 @@ fun ActiveGameScreen(
                                             style = MaterialTheme.typography.labelLarge,
                                             color = TransitTeal,
                                             fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
                                         )
                                         Text(
                                             text = "|",
@@ -396,6 +456,7 @@ fun ActiveGameScreen(
                                             style = MaterialTheme.typography.labelLarge,
                                             color = if (session.capturedRunners.isNotEmpty()) OniRed else MaterialTheme.colorScheme.onSurfaceVariant,
                                             fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
                                         )
                                     }
                                 }
@@ -438,7 +499,7 @@ fun ActiveGameScreen(
                             enabled = requestableTeams.isNotEmpty() && !state.isBusy,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(54.dp)
+                                .heightIn(min = 52.dp)
                                 .testTag("oni_capture_button"),
                             colors = ButtonDefaults.buttonColors(containerColor = OniRed, contentColor = Color.White),
                             shape = RoundedCornerShape(14.dp),
@@ -455,77 +516,101 @@ fun ActiveGameScreen(
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
                             )
                         }
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        val missionBadgeCount = if (isOni) {
+                            session.activeMissions.size
+                        } else {
+                            session.activeMissionsForCurrentUserTeam.size
+                        }
+                        val availableRewardCount = session.rewardsForCurrentUserTeam.count { it.remainingUses > 0 }
                         Button(
-                            onClick = { showMissionsSheet = true },
+                            onClick = {
+                                missionsSheetInitialTab = 0
+                                showMissionsSheet = true
+                            },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = TacticalAmber,
                                 contentColor = Color.White,
                             ),
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("open_missions_sheet_button"),
                         ) {
                             Icon(Icons.Filled.Flag, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("ミッション (${session.activeMissions.size})")
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (isOni) "ミッション ($missionBadgeCount)" else "ミッション ($missionBadgeCount)",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (!isOni) {
+                            OutlinedButton(
+                                onClick = {
+                                    missionsSheetInitialTab = 1
+                                    showMissionsSheet = true
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_rewards_sheet_button"),
+                            ) {
+                                Icon(Icons.Filled.CardGiftcard, contentDescription = null, modifier = Modifier.size(18.dp), tint = TacticalAmber)
+                                Spacer(Modifier.width(4.dp))
+                                Text("報酬 ($availableRewardCount)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                         OutlinedButton(
                             onClick = { showRulesSheet = true },
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("open_rules_sheet_button"),
                         ) {
                             Icon(Icons.Filled.Rule, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("ルール・操作")
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (isOni) "ルール・操作" else "ルール", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
         },
     ) { innerPadding ->
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(innerPadding),
         ) {
-            state.feedbackBanner?.let { msg ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (state.isErrorFeedback) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { viewModel.clearFeedback() },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (state.isErrorFeedback) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text("閉じる", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
+            val compactVertical = maxHeight < 480.dp
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (compactVertical) {
+                            Modifier.verticalScroll(rememberScrollState())
+                        } else {
+                            Modifier.fillMaxSize()
+                        }
+                    )
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+            // 地図・HUD領域（一時メッセージは前面オーバーレイで表示するためレイアウトは移動しない）
 
             if (!state.gpsStatus.hasLocationPermission) {
                 Surface(
@@ -632,58 +717,6 @@ fun ActiveGameScreen(
                 }
             }
 
-            pendingCaptureTeamForMe?.let { pendingTeam ->
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    border = BorderStroke(1.5.dp, OniRed),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("runner_pending_capture_banner"),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Filled.Warning, contentDescription = null, tint = OniRed)
-                            Text(
-                                text = "確保確認が届いています（${pendingTeam.teamName}）",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                        }
-                        Text(
-                            text = "${pendingTeam.captureRequestedByPlayerName ?: "鬼"} から確保の確認が送信されました。確保された場合は下のボタンを押して確定してください。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                        Button(
-                            onClick = { viewModel.confirmCaptureTeam(pendingTeam.teamId, onNavigateToResult) },
-                            enabled = !state.isBusy,
-                            colors = ButtonDefaults.buttonColors(containerColor = OniRed, contentColor = Color.White),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 50.dp)
-                                .testTag("runner_confirm_capture_button"),
-                        ) {
-                            Icon(Icons.Filled.CheckCircle, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "確保を確認する",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
-                }
-            }
-
             if (isOni) {
                 val pendingTeams = session.activeRunnerTeams.filter { it.hasPendingCaptureRequest }
                 if (pendingTeams.isNotEmpty()) {
@@ -705,7 +738,7 @@ fun ActiveGameScreen(
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                             Text(
-                                text = "対象チームが「確保を確認する」を押すと確定します。",
+                                text = "対象チームが「確保を承認する」を押すと確定します（人違い時は拒否されます）。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
@@ -714,11 +747,37 @@ fun ActiveGameScreen(
                 }
             }
 
-            // 地図を中心に大きく配置
+            if (!isOni && oniRevealed && oniRevealUntilMillis != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = TacticalAmber.copy(alpha = 0.18f),
+                    border = BorderStroke(1.dp, TacticalAmber),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("runner_oni_radar_banner"),
+                ) {
+                    Text(
+                        text = "鬼レーダー探知中（残り ${formatCountdown(oniRevealUntilMillis - state.nowMillis)}）— 鬼の位置を地図に表示中",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            // 地図を中心に大きく配置（小画面時は潰れないよう最小高さを確保）
             TokyoTacticalMapCanvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                modifier = if (compactVertical) {
+                    Modifier
+                        .fillMaxWidth()
+                        .height(260.dp)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .heightIn(min = 180.dp)
+                },
                 viewerRole = me?.role,
                 selfPlayer = liveSelfPlayer,
                 teamMates = if (me?.role == PlayerRole.RUNNER) session.participants else emptyList(),
@@ -728,7 +787,7 @@ fun ActiveGameScreen(
                 capturedTeamIds = session.teams.filter { it.isCaptured }.map { it.teamId }.toSet(),
                 capturedPlayerIds = session.capturedRunners.map { it.id }.toSet(),
                 teams = session.teams,
-                activeMissions = if (!isOni) session.activeMissions else emptyList(),
+                activeMissions = if (!isOni) session.activeMissionsForCurrentUserTeam else emptyList(),
                 userLocation = liveCoord,
                 nowMillis = state.nowMillis,
                 publishIntervalMinutes = session.rules.locationRule.publishIntervalMinutes,
@@ -738,7 +797,10 @@ fun ActiveGameScreen(
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { if (!isOni) showMissionsSheet = true },
+                    .clickable {
+                        missionsSheetInitialTab = 0
+                        showMissionsSheet = true
+                    },
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
@@ -806,20 +868,27 @@ fun ActiveGameScreen(
                         }
                     }
                 } else {
-                    val currentMission = session.activeMissions.firstOrNull()
+                    val myTeamId = me?.teamId
+                    val currentMission = session.activeMissionsForCurrentUserTeam.firstOrNull()
                     val targetPublishAt = maxOf(
                         computeNextPublishAtMillis(session, me?.id ?: session.currentUserId),
                         if (session.isDemoSession) session.nextPublishAtMillis else 0L,
                     )
                     val remainPublishMillis = targetPublishAt - state.nowMillis
+                    val skipActive = (myTeamId != null && session.isSkipPublishActiveForTeam(myTeamId, state.nowMillis)) ||
+                        session.skipNextPublishForUser
+                    val delayActive = myTeamId != null && session.isPublishDelayedForTeam(myTeamId, state.nowMillis)
+                    val graceActive = myTeamId != null && session.isGracePeriodActiveForTeam(myTeamId, state.nowMillis)
                     val publishStatusText = when {
                         me?.isCaptured == true -> "位置公開: 捕獲済みのため停止"
                         me?.gpsConsentGranted == false -> "位置公開: 同意オフ（非公開）"
-                        session.skipNextPublishForUser -> "次回位置公開: スキップ有効"
+                        skipActive -> "次回位置公開: スキップ有効"
+                        delayActive && remainPublishMillis > 0L -> "公開10分延期中（あと ${formatCountdown(remainPublishMillis)}）"
+                        graceActive -> "ステルス猶予中（エリア表示のみ）"
                         remainPublishMillis <= 0L -> "次回位置公開: まもなく公開"
                         else -> "次回位置公開まで ${formatCountdown(remainPublishMillis)}"
                     }
-                    val availableRewardsCount = session.earnedRewards.count { it.remainingUses > 0 }
+                    val availableRewardsCount = session.rewardsForCurrentUserTeam.count { it.remainingUses > 0 }
                     Column(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -832,149 +901,125 @@ fun ActiveGameScreen(
                                 text = publishStatusText,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = TransitTeal,
+                                modifier = Modifier.weight(1f),
                             )
                             Text(
-                                text = "保有報酬 ${availableRewardsCount}個",
+                                text = "チーム報酬 ${availableRewardsCount}個",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = TacticalAmber,
                             )
                         }
                         Text(
                             text = currentMission?.let { "ミッション: ${it.title}（タップして詳細）" }
-                                ?: "現在ミッションはありません（タップして報酬を確認）",
+                                ?: "現在自チームの進行中ミッションはありません（タップして確認）",
                             style = MaterialTheme.typography.bodyMedium,
                         )
+                    }
+                }
+            }
+        }
+        }
+    }
+
+        // 全画面モーダル確保確認画面（対象チームの逃走者に表示し、回答まで他操作をすべてブロック）
+        pendingCaptureTeamForMe?.let { pendingTeam ->
+            val teamMemberNames = session.participants
+                .filter { it.id in pendingTeam.memberIds }
+                .joinToString("・") { it.name }
+            FullScreenCaptureConfirmationModal(
+                pendingTeam = pendingTeam,
+                teamMemberNames = teamMemberNames,
+                isBusy = state.isBusy,
+                onConfirm = { viewModel.confirmCaptureTeam(pendingTeam.teamId, onNavigateToResult) },
+                onReject = { viewModel.rejectCaptureTeam(pendingTeam.teamId) },
+            )
+        }
+
+        // レイアウトを動かさない前面ポップアップ通知（数秒後に自動消去・閉じるボタンなし）
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .zIndex(10f),
+        ) {
+            val popup = state.feedbackPopup
+            LaunchedEffect(popup?.id) {
+                if (popup != null) {
+                    delay(3500L)
+                    viewModel.clearFeedback(popup.id)
+                }
+            }
+            AnimatedVisibility(
+                visible = popup != null,
+                enter = fadeIn() + slideInVertically { -it / 2 },
+                exit = fadeOut() + slideOutVertically { -it / 2 },
+            ) {
+                if (popup != null) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (popup.isError) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            DeepNavy
+                        },
+                        contentColor = if (popup.isError) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            Color.White
+                        },
+                        shadowElevation = 8.dp,
+                        border = BorderStroke(
+                            1.dp,
+                            if (popup.isError) OniRed.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.16f),
+                        ),
+                        modifier = Modifier
+                            .widthIn(max = 520.dp)
+                            .fillMaxWidth()
+                            .testTag("active_feedback_popup"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (popup.isError) Icons.Filled.Warning else Icons.Filled.Info,
+                                contentDescription = null,
+                                tint = if (popup.isError) OniRed else TransitTeal,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = popup.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    // ミッション＆報酬パネル（タップで開く整理されたパネル）
+    // ミッション＆報酬パネル（全チーム確認・自チーム達成報告・非GM新規ミッション・報酬使用）
     if (showMissionsSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showMissionsSheet = false },
-            contentWindowInsets = { WindowInsets(0) },
-        ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding(),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("ミッション", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        if (session.isDemoSession) {
-                            TextButton(onClick = viewModel::issueNextMission) { Text("+ 次を発行(デモ)") }
-                        }
-                    }
-                }
-
-                if (session.activeMissions.isEmpty()) {
-                    item {
-                        Text(
-                            text = "現在受けているミッションはありません。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    items(session.activeMissions, key = { it.id }) { mission ->
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(mission.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text(mission.description, style = MaterialTheme.typography.bodySmall)
-                                Text(
-                                    text = "期限 ${formatClockTime(mission.deadlineMillis)} • 報酬: ${mission.rewardType.titleJa}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                )
-                                if (!isOni) {
-                                    Button(
-                                        onClick = {
-                                            selectedProofPhotoUri = null
-                                            missionReportTarget = mission
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("mission_report_button_${mission.id}"),
-                                        colors = ButtonDefaults.buttonColors(containerColor = TransitTeal),
-                                    ) {
-                                        Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("達成報告をする")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                item {
-                    HorizontalDivider()
-                    Spacer(Modifier.height(4.dp))
-                    Text("獲得済み報酬・特殊権利", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                }
-
-                if (session.earnedRewards.isEmpty()) {
-                    item {
-                        Text(
-                            text = "保有している報酬はありません。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    items(session.earnedRewards, key = { it.id }) { reward ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 10.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(Icons.Filled.CardGiftcard, contentDescription = null, tint = TacticalAmber, modifier = Modifier.size(18.dp))
-                                    Text(reward.title, style = MaterialTheme.typography.titleSmall)
-                                }
-                                Text(reward.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("残り ${reward.remainingUses}/${reward.maxUses}回", style = MaterialTheme.typography.labelSmall)
-                            }
-                            Button(
-                                onClick = { rewardToConfirm = reward },
-                                enabled = reward.remainingUses > 0 && !isOni && !state.isBusy,
-                                modifier = Modifier.testTag("use_reward_button_${reward.id}"),
-                            ) {
-                                Text(if (reward.remainingUses > 0) "使う" else "使用済")
-                            }
-                        }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-                    }
-                }
-                item { Spacer(Modifier.height(20.dp)) }
-            }
-        }
+        MissionsAndRewardsSheet(
+            session = session,
+            nowMillis = state.nowMillis,
+            isBusy = state.isBusy,
+            isOffline = state.isOffline,
+            initialTab = missionsSheetInitialTab,
+            onDismiss = { showMissionsSheet = false },
+            onIssueNextMission = viewModel::issueNextMission,
+            onRequestMissionReport = { mission ->
+                selectedProofPhotoUri = null
+                missionReportTarget = mission
+            },
+            onRequestUseReward = { reward ->
+                rewardToConfirm = reward
+            },
+        )
     }
 
     // ルール確認＆デモ操作パネル（連続乗車制限は合意ルール表示のみ・記録UIなし）
@@ -1091,6 +1136,7 @@ fun ActiveGameScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = TransitTeal),
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .testTag("demo_finish_game_button"),
                         ) { Text("タイムアップ終了") }
                         OutlinedButton(
@@ -1098,7 +1144,9 @@ fun ActiveGameScreen(
                                 showRulesSheet = false
                                 showAbortConfirm = true
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
                         ) { Text("ゲーム中止") }
                     }
                 }
@@ -1121,30 +1169,36 @@ fun ActiveGameScreen(
     }
 
     // 未確保の逃走者チームが2つ以上ある場合のチーム選択シート
-    if (showTeamSelectorSheet) {
+    if (showTeamSelectorSheet && pendingCaptureTeamForMe == null) {
         ModalBottomSheet(
             onDismissRequest = { showTeamSelectorSheet = false },
             contentWindowInsets = { WindowInsets(0) },
         ) {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .navigationBarsPadding(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("確保確認を送る逃走者チームを選択", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text(
-                    text = "チームを選択すると対象チームへ確保確認を送信します。対象の逃走者が「確保を確認する」を押すと確定します。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                session.activeRunnerTeams.forEach { team ->
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("確保確認を送る逃走者チームを選択", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "チームを選択すると対象チームへ全画面の確保確認を送信します。対象の逃走者が「確保を承認する」を押すと確定します。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                items(session.activeRunnerTeams, key = { it.teamId }) { team ->
                     val members = session.participants.filter { it.id in team.memberIds }.joinToString("・") { it.name }
                     val isPending = team.hasPendingCaptureRequest
+                    val isRejected = team.isCaptureRequestRejected
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 56.dp)
                             .clickable(enabled = !isPending && !state.isBusy) {
                                 showTeamSelectorSheet = false
                                 viewModel.requestCaptureTeam(team.teamId)
@@ -1167,30 +1221,48 @@ fun ActiveGameScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text("${team.teamName}（${team.memberIds.size}人）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                 Text("メンバー: $members", style = MaterialTheme.typography.bodySmall)
                             }
-                            if (isPending) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = TacticalAmber.copy(alpha = 0.2f),
-                                ) {
-                                    Text(
-                                        text = "確保待ち",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = TacticalAmber,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    )
+                            when {
+                                isPending -> {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = TacticalAmber.copy(alpha = 0.2f),
+                                    ) {
+                                        Text(
+                                            text = "確保待ち",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = TacticalAmber,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                                isRejected -> {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = OniRed.copy(alpha = 0.14f),
+                                    ) {
+                                        Text(
+                                            text = "拒否済み・再依頼可",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = OniRed,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                Spacer(Modifier.height(16.dp))
+                item { Spacer(Modifier.height(16.dp)) }
             }
         }
     }
@@ -1293,5 +1365,170 @@ fun ActiveGameScreen(
                 TextButton(onClick = { showAbortConfirm = false }) { Text("キャンセル") }
             },
         )
+    }
+}
+
+@Composable
+private fun FullScreenCaptureConfirmationModal(
+    pendingTeam: GameTeam,
+    teamMemberNames: String,
+    isBusy: Boolean,
+    onConfirm: () -> Unit,
+    onReject: () -> Unit,
+) {
+    BackHandler(enabled = true) {
+        // 承認または拒否するまで戻る操作をブロック
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(5f)
+            .background(DeepNavy.copy(alpha = 0.96f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {}
+            .systemBarsPadding()
+            .testTag("capture_confirmation_modal"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 600.dp)
+                .align(Alignment.Center)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = OniRed.copy(alpha = 0.22f),
+                    border = BorderStroke(1.5.dp, OniRed),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = OniRed,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "確保確認が届いています",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+
+                Text(
+                    text = "${pendingTeam.teamName}\n確保確認",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color.White.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "送信した鬼: ${pendingTeam.captureRequestedByPlayerName ?: "鬼"}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                        if (teamMemberNames.isNotBlank()) {
+                            Text(
+                                text = "対象チームメンバー: $teamMemberNames",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFCBD5E1),
+                            )
+                        }
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
+                        Text(
+                            text = "近くにいる鬼を探して実際に合流してから回答してください。\n合流できたら「確保を承認する」を押してください。\n人違いや鬼が見つからない場合は「確保を拒否する」を押せます。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color(0xFFE2E8F0),
+                            lineHeight = 22.sp,
+                        )
+                        if (pendingTeam.memberIds.size > 1) {
+                            Text(
+                                text = "※ チームメンバーのうち誰か1人が承認または拒否すると、全員に同期されます。",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF94A3B8),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Button(
+                    onClick = onConfirm,
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OniRed,
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .testTag("runner_confirm_capture_button"),
+                ) {
+                    Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = if (isBusy) "送信中..." else "確保を承認する",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onReject,
+                    enabled = !isBusy,
+                    border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.55f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .testTag("runner_reject_capture_button"),
+                ) {
+                    Icon(Icons.Filled.Cancel, contentDescription = null, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "確保を拒否する",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
     }
 }

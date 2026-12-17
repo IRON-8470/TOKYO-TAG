@@ -1,7 +1,7 @@
 {
   "firestore": [
     {
-      "database": "ai-studio-android-tokyotag-3a1816b4-4e1c-4ff3-9d19-74b58dbf5e23",
+      "database": "ai-studio-android-tokyotag-a024cc79-94de-48e9-8243-3f0e3b357f77",
       "rules": "firestore.rules"
     }
   ],

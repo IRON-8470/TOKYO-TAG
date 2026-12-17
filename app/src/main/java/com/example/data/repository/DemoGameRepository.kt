@@ -17,6 +17,7 @@ import com.example.domain.model.MAX_PLAYERS
 import com.example.domain.model.MAX_TEAM_COUNT
 import com.example.domain.model.MIN_PLAYERS
 import com.example.domain.model.MIN_TEAM_COUNT
+import com.example.domain.model.MissionItem
 import com.example.domain.model.MissionSelectionMethod
 import com.example.domain.model.MissionStatus
 import com.example.domain.model.NotificationPreferences
@@ -26,6 +27,7 @@ import com.example.domain.model.PrivacyPreferences
 import com.example.domain.model.PublishedLocationSnapshot
 import com.example.domain.model.RewardDrawMode
 import com.example.domain.model.RewardItem
+import com.example.domain.model.RewardStatus
 import com.example.domain.model.RewardType
 import com.example.domain.model.RoleAssignmentMode
 import com.example.domain.model.SyncState
@@ -50,6 +52,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import kotlin.random.Random
 
@@ -79,6 +83,7 @@ class DemoGameRepository(
 
     private val demoRouteLogs = mutableMapOf<String, List<GpsLogPoint>>()
     private val sampleLobbies = mutableMapOf<String, GameSession>()
+    private val demoCaptureMutex = Mutex()
 
     init {
         seedInitialDemoData()
@@ -123,6 +128,7 @@ class DemoGameRepository(
                 teamName = "渋谷チーム",
                 role = PlayerRole.RUNNER,
                 memberIds = listOf("local_player_self", "p_run_2"),
+                issuedMissionCount = 1,
             ),
             GameTeam(
                 teamId = "team_runner_2",
@@ -130,6 +136,7 @@ class DemoGameRepository(
                 teamName = "新宿ソロ",
                 role = PlayerRole.RUNNER,
                 memberIds = listOf("p_run_3"),
+                issuedMissionCount = 1,
             ),
         )
         val rawActiveParticipants = listOf(
@@ -221,25 +228,43 @@ class DemoGameRepository(
             teams = demoActiveTeams,
             activeMissions = listOf(
                 TokyoTransitCatalog.defaultMissionPool()[0].copy(
+                    id = "tm_team_runner_1_0",
+                    templateId = TokyoTransitCatalog.defaultMissionPool()[0].id,
+                    teamId = "team_runner_1",
+                    teamName = "渋谷チーム",
                     issuedAtMillis = now - 15 * min,
                     deadlineMillis = now + 30 * min,
                     status = MissionStatus.ACTIVE,
-                )
+                ),
+                TokyoTransitCatalog.defaultMissionPool()[1].copy(
+                    id = "tm_team_runner_2_0",
+                    templateId = TokyoTransitCatalog.defaultMissionPool()[1].id,
+                    teamId = "team_runner_2",
+                    teamName = "新宿ソロ",
+                    issuedAtMillis = now - 12 * min,
+                    deadlineMillis = now + 33 * min,
+                    status = MissionStatus.ACTIVE,
+                ),
             ),
             completedMissions = emptyList(),
-            availableMissionPool = TokyoTransitCatalog.defaultMissionPool().drop(1),
+            availableMissionPool = TokyoTransitCatalog.defaultMissionPool(),
+            missionTemplates = TokyoTransitCatalog.defaultMissionPool(),
             earnedRewards = listOf(
                 RewardItem(
                     id = "rw_init_1",
                     type = RewardType.LIFT_TRANSIT_LIMIT_ONCE,
                     grantedAtMillis = now - 25 * min,
                     sourceMissionTitle = "初期ボーナス報酬",
+                    teamId = "team_runner_1",
+                    teamName = "渋谷チーム",
                 ),
                 RewardItem(
                     id = "rw_init_2",
                     type = RewardType.SKIP_NEXT_LOCATION_PUBLISH,
                     grantedAtMillis = now - 20 * min,
                     sourceMissionTitle = "初期ボーナス報酬",
+                    teamId = "team_runner_1",
+                    teamName = "渋谷チーム",
                 ),
             ),
             events = listOf(
@@ -327,6 +352,10 @@ class DemoGameRepository(
             activeMissions = emptyList(),
             completedMissions = listOf(
                 TokyoTransitCatalog.defaultMissionPool()[0].copy(
+                    id = "tm_h1_run_1_0",
+                    templateId = TokyoTransitCatalog.defaultMissionPool()[0].id,
+                    teamId = "h1_run_1",
+                    teamName = "逃走者チーム1",
                     status = MissionStatus.COMPLETED,
                     completedByPlayerId = "local_player_self",
                     completedByPlayerName = "タクヤ（あなた）",
@@ -382,7 +411,7 @@ class DemoGameRepository(
             events = listOf(
                 GameEvent("h2_e1", hist2Id, GameEventType.GAME_STARTED, "ゲーム開始", "渋谷ハチ公前からスタート", hist2Start),
                 GameEvent("h2_e4", hist2Id, GameEventType.PLAYER_CAPTURED, "逃走者チーム捕獲", "品川駅付近で逃走者チーム（2名）を確保", hist2End, targetTeamId = "h2_run_1", capturedMemberIds = listOf("h2_r1", "h2_r2"), mapX = 0.59f, mapY = 0.87f),
-                GameEvent("h2_e5", hist2Id, GameEventType.GAME_ENDED, "鬼チームの勝利", "逃走者チームを捕獲し終了しました", hist2End),
+                GameEvent("h2_e5", hist2Id, GameEventType.GAME_ENDED, "鬼の勝利", "逃走者チームを捕獲し終了しました", hist2End),
             ),
             publishedSnapshots = emptyList(),
             currentUserId = "local_player_self",
@@ -430,6 +459,7 @@ class DemoGameRepository(
             activeMissions = emptyList(),
             completedMissions = emptyList(),
             availableMissionPool = TokyoTransitCatalog.defaultMissionPool(),
+            missionTemplates = TokyoTransitCatalog.defaultMissionPool(),
             earnedRewards = emptyList(),
             events = emptyList(),
             publishedSnapshots = emptyList(),
@@ -547,7 +577,11 @@ class DemoGameRepository(
         val safeAutoOni = draft.autoOniTeamCount.coerceIn(MIN_TEAM_COUNT, MAX_TEAM_COUNT)
         val safeAutoRunner = draft.autoRunnerTeamCount.coerceIn(MIN_TEAM_COUNT, MAX_TEAM_COUNT)
         val (participants, teams) = rawParticipants to emptyList<GameTeam>()
-        val combinedPool = (draft.customMissions + TokyoTransitCatalog.defaultMissionPool()).distinctBy { it.id }
+        val selectedStandard = TokyoTransitCatalog.defaultMissionPool()
+            .filter { it.id in draft.selectedStandardMissionIds }
+        val combinedPool = (selectedStandard + draft.customMissions)
+            .distinctBy { it.templateId.ifBlank { it.id } }
+            .take(30)
 
         val session = GameSession(
             id = gameId,
@@ -570,6 +604,7 @@ class DemoGameRepository(
             activeMissions = emptyList(),
             completedMissions = emptyList(),
             availableMissionPool = combinedPool,
+            missionTemplates = combinedPool,
             earnedRewards = emptyList(),
             events = emptyList(),
             publishedSnapshots = emptyList(),
@@ -818,6 +853,7 @@ class DemoGameRepository(
         autoRunnerTeamCount: Int,
         roleAssignmentMode: RoleAssignmentMode,
         rules: GameRuleConfig,
+        missionTemplates: List<MissionItem>?,
     ): Result<GameSession> {
         val lobby = _lobbyGame.value ?: return Result.failure(IllegalStateException("待機ルームが見つかりません"))
         if (lobby.id != gameId) return Result.failure(IllegalStateException("対象ルームが一致しません"))
@@ -836,6 +872,10 @@ class DemoGameRepository(
         val safeOni = oniCount.coerceIn(1, 50)
         val safeRunner = runnerCount.coerceIn(1, 50)
         val clampedMax = (safeOni + safeRunner).coerceIn(maxOf(MIN_PLAYERS, lobby.participants.size), MAX_PLAYERS)
+        val nextTemplates = missionTemplates
+            ?.distinctBy { it.templateId.ifBlank { it.id } }
+            ?.take(30)
+            ?: lobby.missionTemplates
         val updated = lobby.copy(
             title = title.trim().ifBlank { lobby.title },
             areaLabel = areaLabel.trim().ifBlank { lobby.areaLabel },
@@ -849,6 +889,8 @@ class DemoGameRepository(
             autoRunnerTeamCount = autoRunnerTeamCount.coerceIn(MIN_TEAM_COUNT, MAX_TEAM_COUNT),
             roleAssignmentMode = roleAssignmentMode,
             rules = rules,
+            missionTemplates = nextTemplates,
+            availableMissionPool = if (missionTemplates != null) nextTemplates else lobby.availableMissionPool,
         )
         _lobbyGame.value = updated
         sampleLobbies[updated.inviteCode] = updated
@@ -920,15 +962,41 @@ class DemoGameRepository(
             lobby.startTimeMillis to lobby.endTimeMillis
         }
 
-        val initialMission = if (lobby.rules.missionRule.missionsEnabled && lobby.availableMissionPool.isNotEmpty()) {
-            listOf(
-                lobby.availableMissionPool.first().copy(
-                    issuedAtMillis = now,
-                    deadlineMillis = now + lobby.rules.missionRule.issueIntervalMinutes * 60_000L,
-                    status = MissionStatus.ACTIVE,
-                )
-            )
+        val templatePool = lobby.missionTemplates
+            .ifEmpty { lobby.availableMissionPool }
+            .ifEmpty { TokyoTransitCatalog.defaultMissionPool() }
+        val missionRule = lobby.rules.missionRule
+        val deadlineMs = now + missionRule.issueIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val initialMissions = if (missionRule.missionsEnabled) {
+            cleanTeams
+                .filter { it.role == PlayerRole.RUNNER && it.memberIds.isNotEmpty() && !it.isCaptured }
+                .map { team ->
+                    val tpl = selectDemoMissionTemplate(
+                        pool = templatePool,
+                        alreadyIssuedForTeam = emptyList(),
+                        issuedCount = 0,
+                        selectionMethod = missionRule.selectionMethod,
+                        rewardDrawMode = missionRule.rewardDrawMode,
+                    )
+                    tpl.copy(
+                        id = "tm_${team.teamId}_0",
+                        templateId = tpl.templateId.ifBlank { tpl.id },
+                        teamId = team.teamId,
+                        teamName = team.teamName,
+                        issuedAtMillis = now,
+                        deadlineMillis = deadlineMs,
+                        status = MissionStatus.ACTIVE,
+                    )
+                }
         } else emptyList()
+
+        val initializedTeams = if (missionRule.missionsEnabled) {
+            cleanTeams.map { team ->
+                if (team.role == PlayerRole.RUNNER && team.memberIds.isNotEmpty() && !team.isCaptured) {
+                    team.copy(issuedMissionCount = 1)
+                } else team
+            }
+        } else cleanTeams
 
         val selfConsent = privacyPrefsProvider().consentInGameLocationSnapshot
         val syncedParticipants = cleanParticipants.map { p ->
@@ -939,7 +1007,7 @@ class DemoGameRepository(
             }
         }
 
-        val initialSnapshots = cleanTeams
+        val initialSnapshots = initializedTeams
             .filter { it.role == PlayerRole.RUNNER && !it.isCaptured }
             .flatMap { team ->
                 syncedParticipants
@@ -979,11 +1047,12 @@ class DemoGameRepository(
             actualStartTimeMillis = now,
             status = GameStatus.ACTIVE,
             participants = syncedParticipants,
-            teams = cleanTeams,
+            teams = initializedTeams,
             oniCount = syncedParticipants.count { it.role == PlayerRole.ONI },
             runnerCount = syncedParticipants.count { it.role == PlayerRole.RUNNER },
-            activeMissions = initialMission,
-            availableMissionPool = if (initialMission.isNotEmpty()) lobby.availableMissionPool.drop(1) else lobby.availableMissionPool,
+            activeMissions = initialMissions,
+            missionTemplates = templatePool,
+            availableMissionPool = templatePool,
             publishedSnapshots = initialSnapshots,
             events = listOf(startEvent),
             nextPublishAtMillis = now + lobby.rules.locationRule.publishIntervalMinutes.coerceAtLeast(1) * 60_000L,
@@ -994,7 +1063,7 @@ class DemoGameRepository(
         return Result.success(active)
     }
 
-    override suspend fun requestCaptureTeam(gameId: String, teamId: String): Result<GameSession> {
+    override suspend fun requestCaptureTeam(gameId: String, teamId: String): Result<GameSession> = demoCaptureMutex.withLock {
         val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
         if (current.id != gameId || current.status != GameStatus.ACTIVE) {
             return Result.failure(IllegalStateException("進行中のゲームのみ確保確認を送信できます"))
@@ -1017,7 +1086,7 @@ class DemoGameRepository(
             return Result.failure(IllegalStateException("${targetTeam.teamName} には既に確保確認を送信済みです（確認待ち）"))
         }
 
-        val now = System.currentTimeMillis()
+        val now = maxOf(System.currentTimeMillis(), (targetTeam.captureRequestedAtMillis ?: 0L) + 1L)
         val updatedTeams = current.teams.map { team ->
             if (team.teamId == targetTeam.teamId) {
                 team.copy(
@@ -1028,13 +1097,27 @@ class DemoGameRepository(
                 )
             } else team
         }
-        val updatedSession = current.copy(teams = updatedTeams)
+        val reqEvent = GameEvent(
+            id = "ev_cap_req_${targetTeam.teamId}_$now",
+            gameId = current.id,
+            type = GameEventType.CAPTURE_REQUESTED,
+            title = "確保確認（${targetTeam.teamName}）",
+            description = "${requester.name} から ${targetTeam.teamName} へ確保確認を送信しました。",
+            timestampMillis = now,
+            actorPlayerId = requester.id,
+            targetTeamId = targetTeam.teamId,
+        )
+        val updatedSession = current.copy(
+            teams = updatedTeams,
+            events = listOf(reqEvent) + current.events,
+        )
         _syncState.value = SyncState.LOCAL_DEMO
         _activeGame.value = updatedSession
+        notificationHelper.notifyGameEvent(reqEvent, notificationPrefsProvider(), isUrgentCapture = true)
         return Result.success(updatedSession)
     }
 
-    override suspend fun confirmCaptureTeam(gameId: String, teamId: String?): Result<GameSession> {
+    override suspend fun confirmCaptureTeam(gameId: String, teamId: String?): Result<GameSession> = demoCaptureMutex.withLock {
         val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
         if (current.id != gameId || current.status != GameStatus.ACTIVE) {
             return Result.failure(IllegalStateException("進行中のゲームのみ確保確認を承認できます"))
@@ -1165,55 +1248,163 @@ class DemoGameRepository(
         return Result.success(updatedSession)
     }
 
+    override suspend fun rejectCaptureTeam(gameId: String, teamId: String?): Result<GameSession> = demoCaptureMutex.withLock {
+        val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
+        if (current.id != gameId || current.status != GameStatus.ACTIVE) {
+            return Result.failure(IllegalStateException("進行中のゲームのみ確保確認を拒否できます"))
+        }
+        if (_simulatedOffline.value) {
+            _syncState.value = SyncState.SYNC_ERROR
+            return Result.failure(IllegalStateException("通信エラー：サーバーへ確保拒否を送信できませんでした。"))
+        }
+
+        val me = current.currentUser
+        if (me?.role != PlayerRole.RUNNER) {
+            return Result.failure(IllegalStateException("確保の拒否は対象の逃走者チームの操作でのみ行えます"))
+        }
+        val targetTeam = if (teamId != null) {
+            current.runnerTeams.find { it.teamId == teamId }
+        } else {
+            current.activeRunnerTeams.find { me.id in it.memberIds }
+        } ?: return Result.failure(IllegalStateException("対象の逃走者チームが見つかりません"))
+
+        if (me.id !in targetTeam.memberIds) {
+            return Result.failure(IllegalStateException("自チーム宛の確保確認のみ拒否できます"))
+        }
+        if (targetTeam.isCaptured) {
+            return Result.failure(IllegalStateException("${targetTeam.teamName} は既に確保済みです"))
+        }
+        if (!targetTeam.hasPendingCaptureRequest) {
+            return Result.failure(IllegalStateException("現在、未処理の確保依頼はありません"))
+        }
+
+        val now = maxOf(System.currentTimeMillis(), (targetTeam.captureRejectedAtMillis ?: 0L) + 1L)
+        val catcherName = targetTeam.captureRequestedByPlayerName ?: "鬼"
+        val updatedTeams = current.teams.map { t ->
+            if (t.teamId == targetTeam.teamId) {
+                t.copy(
+                    captureRequestStatus = CaptureRequestStatus.REJECTED,
+                    captureRejectedByPlayerId = me.id,
+                    captureRejectedByPlayerName = me.name,
+                    captureRejectedAtMillis = now,
+                )
+            } else t
+        }
+        val rejectEvent = GameEvent(
+            id = "ev_cap_rej_${targetTeam.teamId}_$now",
+            gameId = current.id,
+            type = GameEventType.CAPTURE_REJECTED,
+            title = "${targetTeam.teamName}が確保を拒否",
+            description = "${me.name} が $catcherName からの確保依頼を拒否しました。",
+            timestampMillis = now,
+            actorPlayerId = me.id,
+            targetTeamId = targetTeam.teamId,
+        )
+        val updatedSession = current.copy(
+            teams = updatedTeams,
+            events = listOf(rejectEvent) + current.events,
+        )
+        _syncState.value = SyncState.LOCAL_DEMO
+        _activeGame.value = updatedSession
+        notificationHelper.notifyGameEvent(rejectEvent, notificationPrefsProvider())
+        return Result.success(updatedSession)
+    }
+
     override suspend fun reportMissionComplete(
         gameId: String,
         missionId: String,
         proofPhotoUri: String?,
-    ): Result<GameSession> {
-        val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
+    ): Result<GameSession> = demoCaptureMutex.withLock {
+        val current = _activeGame.value ?: return Result.failure(IllegalStateException("ゲーム終了後または進行中のゲームがありません"))
+        if (current.id != gameId || current.status != GameStatus.ACTIVE) {
+            return Result.failure(IllegalStateException("ゲーム終了後はミッション達成を報告できません"))
+        }
         if (_simulatedOffline.value) {
             _syncState.value = SyncState.SYNC_ERROR
             return Result.failure(IllegalStateException("通信エラー：ミッション達成をサーバーに送信できませんでした。"))
         }
+        val missionRule = current.rules.missionRule
+        if (!missionRule.missionsEnabled) {
+            return Result.failure(IllegalStateException("このゲームではミッション機能が無効です"))
+        }
 
-        val mission = current.activeMissions.find { it.id == missionId }
+        val user = current.currentUser
+            ?: return Result.failure(IllegalStateException("参加者情報が見つかりません"))
+        if (user.role != PlayerRole.RUNNER) {
+            return Result.failure(IllegalStateException("ミッション達成報告は逃走者チームのみ実行できます"))
+        }
+        val userTeam = user.teamId?.let { tid -> current.teams.firstOrNull { it.teamId == tid } }
+            ?: return Result.failure(IllegalStateException("所属チームが見つかりません"))
+        if (userTeam.role != PlayerRole.RUNNER || userTeam.isCaptured) {
+            return Result.failure(IllegalStateException("確保済みのチームはミッション達成を報告できません"))
+        }
+
+        val existingMission = (current.activeMissions + current.completedMissions).find { it.id == missionId }
             ?: return Result.failure(IllegalArgumentException("対象ミッションが見つかりません"))
+        if (existingMission.teamId != null && existingMission.teamId != userTeam.teamId) {
+            return Result.failure(IllegalStateException("自チームのミッションのみ達成報告できます"))
+        }
+        if (existingMission.status == MissionStatus.COMPLETED) {
+            if (existingMission.completedByPlayerId == user.id) {
+                return Result.success(current)
+            }
+            return Result.failure(IllegalStateException("このミッションは既に ${existingMission.completedByPlayerName ?: "メンバー"} が達成済みです"))
+        }
+        if (existingMission.status != MissionStatus.ACTIVE) {
+            return Result.failure(IllegalStateException("このミッションは現在進行中ではありません"))
+        }
 
         val now = System.currentTimeMillis()
-        val user = current.currentUser
-        val completedMission = mission.copy(
+        val rewardId = "rew_$missionId"
+        val shouldGrantReward = missionRule.rewardsEnabled && current.earnedRewards.none { it.id == rewardId }
+        val rewardType = when {
+            existingMission.rewardType != RewardType.SKIP_NEXT_LOCATION_PUBLISH ||
+                missionRule.rewardDrawMode != RewardDrawMode.SHARED_LIST -> existingMission.rewardType
+            else -> RewardType.entries[current.completedMissions.size % RewardType.entries.size]
+        }
+
+        val grantedReward: RewardItem? = if (shouldGrantReward) {
+            val title = existingMission.customRewardLabel?.trim()?.takeIf { it.isNotEmpty() }
+                ?: rewardType.titleJa
+            RewardItem(
+                id = rewardId,
+                type = rewardType,
+                title = title,
+                description = rewardType.descriptionJa,
+                remainingUses = rewardType.defaultUses,
+                maxUses = rewardType.defaultUses,
+                grantedAtMillis = now,
+                sourceMissionTitle = existingMission.title,
+                teamId = userTeam.teamId,
+                teamName = userTeam.teamName,
+                sourceMissionDocId = missionId,
+                status = RewardStatus.AVAILABLE,
+            )
+        } else null
+
+        val completedMission = existingMission.copy(
             status = MissionStatus.COMPLETED,
-            completedByPlayerId = user?.id,
-            completedByPlayerName = user?.name,
+            teamId = existingMission.teamId ?: userTeam.teamId,
+            teamName = existingMission.teamName ?: userTeam.teamName,
+            completedByPlayerId = user.id,
+            completedByPlayerName = user.name,
             completedAtMillis = now,
             proofPhotoUri = proofPhotoUri,
+            rewardId = if (missionRule.rewardsEnabled) rewardId else null,
         )
 
         val completeEvent = GameEvent(
-            id = "ev_mcomp_${mission.id}_$now",
+            id = "ev_mcomp_${existingMission.id}_$now",
             gameId = current.id,
             type = GameEventType.MISSION_COMPLETED,
-            title = "ミッション達成: ${mission.title}",
-            description = "${user?.name ?: "逃走者"} が達成報告を行いました。",
+            title = "ミッション達成: ${existingMission.title}",
+            description = "${userTeam.teamName}（${user.name}）が達成報告を行いました。",
             timestampMillis = now,
-            actorPlayerId = user?.id,
-            mapX = mission.targetMapX,
-            mapY = mission.targetMapY,
+            actorPlayerId = user.id,
+            targetTeamId = userTeam.teamId,
+            mapX = existingMission.targetMapX,
+            mapY = existingMission.targetMapY,
         )
-
-        val grantedReward: RewardItem? = if (current.rules.missionRule.rewardsEnabled) {
-            val rewardType = when (current.rules.missionRule.rewardDrawMode) {
-                RewardDrawMode.FIXED_PER_MISSION -> mission.rewardType
-                RewardDrawMode.RANDOM_POOL -> RewardType.entries.random()
-                RewardDrawMode.SHARED_LIST -> RewardType.entries[current.completedMissions.size % RewardType.entries.size]
-            }
-            RewardItem(
-                id = "rw_${UUID.randomUUID().toString().take(6)}",
-                type = rewardType,
-                grantedAtMillis = now,
-                sourceMissionTitle = mission.title,
-            )
-        } else null
 
         val newEvents = buildList {
             if (grantedReward != null) {
@@ -1223,9 +1414,10 @@ class DemoGameRepository(
                         gameId = current.id,
                         type = GameEventType.REWARD_GRANTED,
                         title = "報酬獲得: ${grantedReward.title}",
-                        description = grantedReward.description,
+                        description = "${userTeam.teamName}: ${grantedReward.description}",
                         timestampMillis = now,
-                        actorPlayerId = user?.id,
+                        actorPlayerId = user.id,
+                        targetTeamId = userTeam.teamId,
                     )
                 )
             }
@@ -1244,29 +1436,62 @@ class DemoGameRepository(
         return Result.success(updated)
     }
 
-    override suspend fun issueNextMission(gameId: String): Result<GameSession> {
+    override suspend fun issueNextMission(gameId: String): Result<GameSession> = demoCaptureMutex.withLock {
         val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
+        if (current.id != gameId || current.status != GameStatus.ACTIVE) {
+            return Result.failure(IllegalStateException("ゲーム終了後は新しいミッションを受領できません"))
+        }
+        if (_simulatedOffline.value) {
+            _syncState.value = SyncState.SYNC_ERROR
+            return Result.failure(IllegalStateException("通信エラー：オフライン状態のためミッションを受領できません。"))
+        }
         if (!current.rules.missionRule.missionsEnabled) {
             return Result.failure(IllegalStateException("このゲームではミッション機能が無効です"))
         }
-        if (current.activeMissions.size >= current.rules.missionRule.maxConcurrentMissions) {
-            return Result.failure(IllegalStateException("同時進行できるミッション上限（${current.rules.missionRule.maxConcurrentMissions}件）に達しています"))
+        val user = current.currentUser
+            ?: return Result.failure(IllegalStateException("参加者情報が見つかりません"))
+        if (user.role != PlayerRole.RUNNER) {
+            return Result.failure(IllegalStateException("ミッション受領は逃走者チームのみ実行できます"))
+        }
+        val userTeam = user.teamId?.let { tid -> current.teams.firstOrNull { it.teamId == tid } }
+            ?: return Result.failure(IllegalStateException("所属チームが見つかりません"))
+        if (userTeam.role != PlayerRole.RUNNER || userTeam.isCaptured) {
+            return Result.failure(IllegalStateException("生存中の逃走者チームメンバーのみ次のミッションを受領できます"))
         }
 
-        val pool = current.availableMissionPool.ifEmpty {
-            TokyoTransitCatalog.defaultMissionPool().filter { candidate ->
-                current.activeMissions.none { it.id == candidate.id }
-            }
+        val teamActiveCount = current.activeMissionsForTeam(userTeam.teamId).size
+        val maxConcurrent = current.rules.missionRule.maxConcurrentMissions.coerceAtLeast(1)
+        if (teamActiveCount >= maxConcurrent) {
+            return Result.failure(IllegalStateException("同時進行できるミッション上限（${maxConcurrent}件）に達しています"))
         }
-        val nextTemplate = when (current.rules.missionRule.selectionMethod) {
-            MissionSelectionMethod.RANDOM_POOL -> pool.randomOrNull()
-            else -> pool.firstOrNull()
-        } ?: return Result.failure(IllegalStateException("発行可能なミッションがありません"))
+
+        val pool = current.missionTemplates
+            .ifEmpty { current.availableMissionPool }
+            .ifEmpty { TokyoTransitCatalog.defaultMissionPool() }
+        val teamHistory = (current.activeMissions + current.completedMissions)
+            .filter { it.teamId == userTeam.teamId }
+        val seq = maxOf(userTeam.issuedMissionCount, teamHistory.size)
+        val missionDocId = "tm_${userTeam.teamId}_$seq"
+        if (teamHistory.any { it.id == missionDocId }) {
+            return Result.success(current)
+        }
+
+        val nextTemplate = selectDemoMissionTemplate(
+            pool = pool,
+            alreadyIssuedForTeam = teamHistory,
+            issuedCount = seq,
+            selectionMethod = current.rules.missionRule.selectionMethod,
+            rewardDrawMode = current.rules.missionRule.rewardDrawMode,
+        )
 
         val now = System.currentTimeMillis()
         val issued = nextTemplate.copy(
+            id = missionDocId,
+            templateId = nextTemplate.templateId.ifBlank { nextTemplate.id },
+            teamId = userTeam.teamId,
+            teamName = userTeam.teamName,
             issuedAtMillis = now,
-            deadlineMillis = now + current.rules.missionRule.issueIntervalMinutes * 60_000L,
+            deadlineMillis = now + current.rules.missionRule.issueIntervalMinutes.coerceAtLeast(1) * 60_000L,
             status = MissionStatus.ACTIVE,
         )
         val event = GameEvent(
@@ -1274,15 +1499,19 @@ class DemoGameRepository(
             gameId = current.id,
             type = GameEventType.MISSION_ISSUED,
             title = "新ミッション: ${issued.title}",
-            description = issued.description,
+            description = "${userTeam.teamName}: ${issued.description}",
             timestampMillis = now,
+            targetTeamId = userTeam.teamId,
             mapX = issued.targetMapX,
             mapY = issued.targetMapY,
         )
 
+        val updatedTeams = current.teams.map { t ->
+            if (t.teamId == userTeam.teamId) t.copy(issuedMissionCount = seq + 1) else t
+        }
         val updated = current.copy(
+            teams = updatedTeams,
             activeMissions = current.activeMissions + issued,
-            availableMissionPool = pool.filterNot { it.id == nextTemplate.id },
             events = listOf(event) + current.events,
         )
         _activeGame.value = updated
@@ -1290,34 +1519,80 @@ class DemoGameRepository(
         return Result.success(updated)
     }
 
-    override suspend fun useReward(gameId: String, rewardId: String): Result<GameSession> {
+    override suspend fun useReward(gameId: String, rewardId: String): Result<GameSession> = demoCaptureMutex.withLock {
         val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
-        val reward = current.earnedRewards.find { it.id == rewardId && it.remainingUses > 0 }
-            ?: return Result.failure(IllegalStateException("使用可能な報酬がありません"))
-
+        if (current.id != gameId || current.status != GameStatus.ACTIVE) {
+            return Result.failure(IllegalStateException("ゲーム終了後は報酬を使用できません"))
+        }
         if (_simulatedOffline.value) {
             _syncState.value = SyncState.SYNC_ERROR
             return Result.failure(IllegalStateException("通信エラー：サーバーで報酬使用を確認できなかったため、回数は消費されませんでした。"))
         }
-
-        _syncState.value = SyncState.SYNCING
-        delay(250)
-
-        val now = System.currentTimeMillis()
-        val updatedRewards = current.earnedRewards.map {
-            if (it.id == rewardId) it.copy(remainingUses = (it.remainingUses - 1).coerceAtLeast(0)) else it
+        val user = current.currentUser
+            ?: return Result.failure(IllegalStateException("参加者情報が見つかりません"))
+        if (user.role != PlayerRole.RUNNER) {
+            return Result.failure(IllegalStateException("報酬の使用は逃走者チームのみ実行できます"))
+        }
+        val userTeam = user.teamId?.let { tid -> current.teams.firstOrNull { it.teamId == tid } }
+            ?: return Result.failure(IllegalStateException("所属チームが見つかりません"))
+        if (userTeam.role != PlayerRole.RUNNER || userTeam.isCaptured) {
+            return Result.failure(IllegalStateException("確保済みのチームは報酬を使用できません"))
         }
 
-        var nextPublish = current.nextPublishAtMillis
-        var skipNext = current.skipNextPublishForUser
-        var oniRevealedUntil = current.oniRevealedUntilMillis
+        val reward = current.earnedRewards.find { it.id == rewardId }
+            ?: return Result.failure(IllegalStateException("指定された報酬が見つかりません"))
+        if (reward.teamId != null && reward.teamId != userTeam.teamId) {
+            return Result.failure(IllegalStateException("自チームに付与された報酬のみ使用できます"))
+        }
+        if (reward.remainingUses <= 0) {
+            return Result.failure(IllegalStateException("この報酬はすでに使用済みです（二重使用はできません）"))
+        }
 
-        when (reward.type) {
-            RewardType.SKIP_NEXT_LOCATION_PUBLISH -> skipNext = true
-            RewardType.DELAY_NEXT_PUBLISH_10M -> nextPublish += 10 * 60_000L
-            RewardType.REVEAL_ONI_LOCATION_ONCE -> oniRevealedUntil = now + 3 * 60_000L
-            RewardType.LIFT_TRANSIT_LIMIT_ONCE -> Unit
-            RewardType.GRACE_PERIOD_15M -> nextPublish += 15 * 60_000L
+        _syncState.value = SyncState.SYNCING
+        delay(200)
+
+        val now = System.currentTimeMillis()
+        val intervalMs = current.rules.locationRule.publishIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val normalNext = maxOf(computeNextPublishAtMillis(current, user.id), now)
+        val effectUntilMillis: Long? = when (reward.type) {
+            RewardType.SKIP_NEXT_LOCATION_PUBLISH -> normalNext + intervalMs
+            RewardType.DELAY_NEXT_PUBLISH_10M -> normalNext + 10 * 60_000L
+            RewardType.GRACE_PERIOD_15M -> now + 15 * 60_000L
+            RewardType.REVEAL_ONI_LOCATION_ONCE -> now + 3 * 60_000L
+            RewardType.LIFT_TRANSIT_LIMIT_ONCE -> null
+        }
+
+        val newRemaining = (reward.remainingUses - 1).coerceAtLeast(0)
+        val newStatus = when {
+            newRemaining > 0 -> RewardStatus.AVAILABLE
+            effectUntilMillis != null -> RewardStatus.ACTIVE_EFFECT
+            else -> RewardStatus.EXHAUSTED
+        }
+
+        val updatedRewards = current.earnedRewards.map {
+            if (it.id == rewardId) {
+                it.copy(
+                    remainingUses = newRemaining,
+                    status = newStatus,
+                    effectUntilMillis = effectUntilMillis,
+                    effectConsumed = (effectUntilMillis == null),
+                    lastUsedByPlayerId = user.id,
+                    lastUsedByPlayerName = user.name,
+                    lastUsedAtMillis = now,
+                )
+            } else it
+        }
+
+        val updatedTeams = if (reward.type == RewardType.REVEAL_ONI_LOCATION_ONCE && effectUntilMillis != null) {
+            current.teams.map { t ->
+                if (t.teamId == userTeam.teamId) t.copy(oniRevealedUntilMillis = effectUntilMillis) else t
+            }
+        } else current.teams
+
+        val oniRevealedUntil = if (reward.type == RewardType.REVEAL_ONI_LOCATION_ONCE) {
+            effectUntilMillis
+        } else {
+            current.oniRevealedUntilMillis
         }
 
         val event = GameEvent(
@@ -1325,20 +1600,24 @@ class DemoGameRepository(
             gameId = current.id,
             type = GameEventType.REWARD_USED,
             title = "報酬を使用: ${reward.title}",
-            description = reward.description,
+            description = "${userTeam.teamName}（${user.name}）が使用しました。",
             timestampMillis = now,
-            actorPlayerId = current.currentUserId,
+            actorPlayerId = user.id,
+            targetTeamId = userTeam.teamId,
         )
 
-        val updated = current.copy(
+        val preliminary = current.copy(
+            teams = updatedTeams,
             earnedRewards = updatedRewards,
-            nextPublishAtMillis = nextPublish,
-            skipNextPublishForUser = skipNext,
             oniRevealedUntilMillis = oniRevealedUntil,
             events = listOf(event) + current.events,
         )
+        val updated = preliminary.copy(
+            nextPublishAtMillis = computeNextPublishAtMillis(preliminary, user.id),
+        )
         _syncState.value = SyncState.LOCAL_DEMO
         _activeGame.value = updated
+        notificationHelper.notifyGameEvent(event, notificationPrefsProvider())
         return Result.success(updated)
     }
 
@@ -1379,11 +1658,14 @@ class DemoGameRepository(
         }
 
         val newSnapshots = current.activeRunnerTeams.flatMap { team ->
+            val skipForTeam = current.isSkipPublishActiveForTeam(team.teamId, now)
+            val graceForTeam = current.isGracePeriodActiveForTeam(team.teamId, now)
             updatedParticipants
                 .filter { p ->
                     p.id in team.memberIds &&
                         !p.isCaptured &&
                         p.gpsConsentGranted &&
+                        !skipForTeam &&
                         !(p.id == current.currentUserId && current.skipNextPublishForUser)
                 }
                 .map { runner ->
@@ -1404,7 +1686,11 @@ class DemoGameRepository(
                         longitude = lng,
                         mapX = mx,
                         mapY = my,
-                        nearStationName = TokyoTransitCatalog.nearestAreaLabel(lat, lng),
+                        nearStationName = if (graceForTeam) {
+                            "東京都区部（エリア表示のみ）"
+                        } else {
+                            TokyoTransitCatalog.nearestAreaLabel(lat, lng)
+                        },
                         capturedAtMillis = recordedAt,
                         accuracyMeters = accuracy,
                         isDelayedFallback = isDelayed,
@@ -1424,20 +1710,49 @@ class DemoGameRepository(
             timestampMillis = now,
         )
 
-        val intervalMs = current.rules.locationRule.publishIntervalMinutes.coerceAtLeast(1) * 60_000L
         val publishedRunnerIds = newSnapshots.map { it.targetPlayerId }.toSet()
         val finalParticipants = updatedParticipants.map { p ->
             if (p.id in publishedRunnerIds) p.copy(lastLocationPublishedAtMillis = now) else p
         }
-        val updated = current.copy(
+        val preliminary = current.copy(
             participants = finalParticipants,
             publishedSnapshots = newSnapshots,
             skipNextPublishForUser = false,
-            nextPublishAtMillis = now + intervalMs,
             events = listOf(event) + current.events,
+        )
+        val updated = preliminary.copy(
+            nextPublishAtMillis = computeNextPublishAtMillis(preliminary, current.currentUserId),
         )
         _activeGame.value = updated
         return Result.success(updated)
+    }
+
+    private fun selectDemoMissionTemplate(
+        pool: List<MissionItem>,
+        alreadyIssuedForTeam: List<MissionItem>,
+        issuedCount: Int,
+        selectionMethod: MissionSelectionMethod,
+        rewardDrawMode: RewardDrawMode,
+    ): MissionItem {
+        val safePool = pool.ifEmpty { TokyoTransitCatalog.defaultMissionPool() }
+        val cycleIndex = alreadyIssuedForTeam.size / safePool.size
+        val usedInCycle = alreadyIssuedForTeam
+            .drop(cycleIndex * safePool.size)
+            .map { it.templateId.ifBlank { it.id } }
+            .toSet()
+        val unusedInCycle = safePool.filter { it.templateId.ifBlank { it.id } !in usedInCycle }
+            .ifEmpty { safePool }
+        val chosen = when (selectionMethod) {
+            MissionSelectionMethod.ORDERED_LIST -> safePool[issuedCount % safePool.size]
+            MissionSelectionMethod.NON_REPEATING_CYCLE -> unusedInCycle.first()
+            MissionSelectionMethod.RANDOM_POOL -> unusedInCycle.random()
+        }
+        val resolvedReward = if (rewardDrawMode == RewardDrawMode.RANDOM_POOL) {
+            RewardType.entries.random()
+        } else {
+            chosen.rewardType
+        }
+        return chosen.copy(rewardType = resolvedReward)
     }
 
     suspend fun publishLocationSnapshotIfDue(gameId: String): Result<GameSession> {
@@ -1514,7 +1829,7 @@ class DemoGameRepository(
         return Result.success(Unit)
     }
 
-    override suspend fun abortGame(gameId: String): Result<GameSession> {
+    override suspend fun abortGame(gameId: String): Result<GameSession> = demoCaptureMutex.withLock {
         val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
         if (current.id != gameId || current.status != GameStatus.ACTIVE) {
             return Result.success(current)
@@ -1541,7 +1856,7 @@ class DemoGameRepository(
         return Result.success(finished)
     }
 
-    override suspend fun finishGameByTimeout(gameId: String): Result<GameSession> {
+    override suspend fun finishGameByTimeout(gameId: String): Result<GameSession> = demoCaptureMutex.withLock {
         val current = _activeGame.value ?: return Result.failure(IllegalStateException("進行中のゲームがありません"))
         if (current.id != gameId || current.status != GameStatus.ACTIVE) {
             return Result.success(current)

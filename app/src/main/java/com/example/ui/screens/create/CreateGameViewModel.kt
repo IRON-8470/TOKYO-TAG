@@ -261,6 +261,44 @@ class CreateGameViewModel(
         }
     }
 
+    fun toggleStandardMission(missionId: String) {
+        _uiState.update { state ->
+            val current = state.draft.selectedStandardMissionIds
+            val next = if (missionId in current) {
+                current - missionId
+            } else {
+                if (current.size + state.draft.customMissions.size >= 30) {
+                    return@update state.copy(errorMessage = "ミッション候補は合計30件まで設定できます")
+                }
+                current + missionId
+            }
+            state.copy(
+                draft = state.draft.copy(selectedStandardMissionIds = next),
+                errorMessage = null,
+            )
+        }
+    }
+
+    fun selectAllStandardMissions() {
+        _uiState.update { state ->
+            val remainingSlots = (30 - state.draft.customMissions.size).coerceAtLeast(0)
+            val allIds = TokyoTransitCatalog.defaultMissionPool().map { it.id }.take(remainingSlots)
+            state.copy(
+                draft = state.draft.copy(selectedStandardMissionIds = allIds),
+                errorMessage = null,
+            )
+        }
+    }
+
+    fun clearStandardMissions() {
+        _uiState.update { state ->
+            state.copy(
+                draft = state.draft.copy(selectedStandardMissionIds = emptyList()),
+                errorMessage = null,
+            )
+        }
+    }
+
     fun addCustomMission(
         title: String,
         description: String,
@@ -269,11 +307,16 @@ class CreateGameViewModel(
         rewardType: RewardType,
     ) {
         if (title.isBlank()) return
+        val currentDraft = _uiState.value.draft
+        if (currentDraft.selectedStandardMissionIds.size + currentDraft.customMissions.size >= 30) {
+            _uiState.update { it.copy(errorMessage = "ミッション候補は合計30件まで設定できます") }
+            return
+        }
         val station = TokyoTransitCatalog.stationByName(stationName)
         val mission = MissionItem(
             id = "m_custom_${UUID.randomUUID().toString().take(6)}",
             title = title.trim(),
-            description = description.ifBlank { "${station.nameJa}駅周辺でのミッション条件を達成せよ。" },
+            description = description.trim().ifBlank { "${station.nameJa}駅周辺でのミッション条件を達成せよ。" },
             type = type,
             targetStationName = station.nameJa,
             targetMapX = station.mapX,
@@ -282,7 +325,10 @@ class CreateGameViewModel(
             isCustom = true,
         )
         _uiState.update {
-            it.copy(draft = it.draft.copy(customMissions = it.draft.customMissions + mission))
+            it.copy(
+                draft = it.draft.copy(customMissions = it.draft.customMissions + mission),
+                errorMessage = null,
+            )
         }
     }
 
@@ -291,7 +337,8 @@ class CreateGameViewModel(
             it.copy(
                 draft = it.draft.copy(
                     customMissions = it.draft.customMissions.filterNot { m -> m.id == missionId }
-                )
+                ),
+                errorMessage = null,
             )
         }
     }
@@ -305,6 +352,13 @@ class CreateGameViewModel(
         val scheduleValidation = validateGameSchedule(currentDraft.startTimeMillis, currentDraft.endTimeMillis)
         if (!scheduleValidation.isValid) {
             _uiState.update { it.copy(errorMessage = scheduleValidation.summaryError ?: "開始・終了日時を確認してください") }
+            return
+        }
+        if (currentDraft.rules.missionRule.missionsEnabled &&
+            currentDraft.selectedStandardMissionIds.isEmpty() &&
+            currentDraft.customMissions.isEmpty()
+        ) {
+            _uiState.update { it.copy(errorMessage = "ミッションが有効です。標準またはカスタムミッションを1件以上選択してください") }
             return
         }
         viewModelScope.launch {

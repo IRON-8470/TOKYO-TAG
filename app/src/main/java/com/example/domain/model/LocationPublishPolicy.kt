@@ -27,7 +27,22 @@ fun computeNextPublishAtMillis(
     val anchor = ownLastPublishedAt
         ?: session.actualStartTimeMillis
         ?: session.startTimeMillis
-    return anchor + intervalMs
+    val normalNext = anchor + intervalMs
+    val teamId = session.participants.firstOrNull { it.id == uid }?.teamId
+    val rewardNext = if (teamId != null) {
+        session.rewardsForTeam(teamId)
+            .filter {
+                (it.type == RewardType.SKIP_NEXT_LOCATION_PUBLISH ||
+                    it.type == RewardType.DELAY_NEXT_PUBLISH_10M) &&
+                    !it.effectConsumed &&
+                    it.effectUntilMillis != null
+            }
+            .maxOfOrNull { it.effectUntilMillis ?: 0L }
+            ?: 0L
+    } else {
+        0L
+    }
+    return maxOf(normalNext, rewardNext)
 }
 
 fun filterVisiblePublishedSnapshotsForOni(session: GameSession): List<PublishedLocationSnapshot> {
@@ -188,9 +203,17 @@ fun evaluatePublishEligibility(
 
     if (nowMillis < nextEligible) {
         val remainMin = ((nextEligible - nowMillis + 59_999L) / 60_000L).coerceAtLeast(1L)
+        val reason = when {
+            session.isSkipPublishActiveForTeam(myTeam.teamId, nowMillis) ->
+                "位置公開スキップ報酬が発動中のため、次回の公開を1回免除しています（再開まで約${remainMin}分）。"
+            session.isPublishDelayedForTeam(myTeam.teamId, nowMillis) ->
+                "位置公開10分延期報酬が発動中のため、次回公開時刻を延長しています（あと約${remainMin}分）。"
+            else ->
+                "前回の公開から設定間隔（${session.rules.locationRule.publishIntervalMinutes}分）に達していません（あと約${remainMin}分）。"
+        }
         return PublishEligibilityResult(
             shouldPublish = false,
-            reason = "前回の公開から設定間隔（${session.rules.locationRule.publishIntervalMinutes}分）に達していません（あと約${remainMin}分）。",
+            reason = reason,
             nextEligibleAtMillis = nextEligible,
         )
     }

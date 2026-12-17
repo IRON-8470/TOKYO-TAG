@@ -12,6 +12,8 @@ import com.example.data.repository.GameRepository
 import com.example.data.repository.LocationRepository
 import com.example.domain.model.CaptureRequestStatus
 import com.example.domain.model.CreateGameDraft
+import com.example.domain.model.GameEvent
+import com.example.domain.model.GameEventType
 import com.example.domain.model.GameRuleConfig
 import com.example.domain.model.GameSession
 import com.example.domain.model.GameStatus
@@ -21,10 +23,19 @@ import com.example.domain.model.MAX_PLAYERS
 import com.example.domain.model.MAX_TEAM_COUNT
 import com.example.domain.model.MIN_PLAYERS
 import com.example.domain.model.MIN_TEAM_COUNT
+import com.example.domain.model.MissionItem
+import com.example.domain.model.MissionRuleConfig
+import com.example.domain.model.MissionSelectionMethod
+import com.example.domain.model.MissionStatus
+import com.example.domain.model.NotificationPreferences
 import com.example.domain.model.PlayerParticipant
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.PublishedLocationSnapshot
 import com.example.domain.model.RemoteGameStatus
+import com.example.domain.model.RewardDrawMode
+import com.example.domain.model.RewardItem
+import com.example.domain.model.RewardStatus
+import com.example.domain.model.RewardType
 import com.example.domain.model.RoleAssignmentMode
 import com.example.domain.model.SyncState
 import com.example.domain.model.TeamFormationMode
@@ -40,6 +51,8 @@ import com.example.domain.model.reconcileTeamsPreservingAssignments
 import com.example.domain.model.upsertManualTeam
 import com.example.domain.model.validateGameSchedule
 import com.example.domain.model.validateTeamFormation
+import com.example.domain.model.victoryMessage
+import com.example.service.NotificationHelper
 import kotlinx.coroutines.sync.withLock
 import com.google.firebase.FirebaseApp
 import com.google.firebase.Timestamp
@@ -80,6 +93,8 @@ class FirestoreGameRepository(
     private val authGateway: FirebaseAuthGateway,
     private val preferencesDataStore: UserPreferencesDataStore,
     private val locationRepository: LocationRepository,
+    private val notificationHelper: NotificationHelper = NotificationHelper(context.applicationContext),
+    private val notificationPrefsProvider: () -> NotificationPreferences = { NotificationPreferences() },
 ) : GameRepository, CloudFunctionsGameAuthority, FirestoreGpsSyncGateway {
 
     private val appContext = context.applicationContext
@@ -99,7 +114,7 @@ class FirestoreGameRepository(
             isAuthConnected = authGateway.authState.value.isSignedIn,
             isFirestoreConnected = _syncState.value == SyncState.ONLINE || _syncState.value == SyncState.SYNCING,
             isCloudFunctionsReady = false,
-            setupNotes = "Firebase Auth / Cloud Firestore 接続済み（第3段階：GPS記録・同期・位置情報公開・経路共有）。Cloud Functionsは未導入です。",
+            setupNotes = "Firebase Auth / Cloud Firestore 接続済み（第5段階：ミッション・報酬同期・GPS・ルール判定対応）。Cloud Functionsは未導入です。",
         )
 
     private val _activeGame = MutableStateFlow<GameSession?>(null)
@@ -121,6 +136,21 @@ class FirestoreGameRepository(
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
 
     private var userGamesRegistration: ListenerRegistration? = null
+    private var activeMembersRegistration: ListenerRegistration? = null
+    private var activeTeamsRegistration: ListenerRegistration? = null
+    private var activeMissionsRegistration: ListenerRegistration? = null
+    private var activeRewardsRegistration: ListenerRegistration? = null
+    private var trackedActiveGameId: String? = null
+    private var latestActiveDto: GameDto? = null
+    private var latestActiveMembers: List<GameMemberDto> = emptyList()
+    private var latestActiveTeams: List<GameTeamDto> = emptyList()
+    private var latestActiveMissions: List<TeamMissionDto> = emptyList()
+    private var latestActiveRewards: List<TeamRewardDto> = emptyList()
+    private var listenerAttachedAtMillis: Long = System.currentTimeMillis()
+    private val lastObservedTeamsByGame = mutableMapOf<String, Map<String, GameTeam>>()
+    private val lastObservedMissionsByGame = mutableMapOf<String, Map<String, MissionItem>>()
+    private val lastObservedRewardsByGame = mutableMapOf<String, Map<String, RewardItem>>()
+    private val lastObservedGameStatusById = mutableMapOf<String, GameStatus>()
     private var isRepositoryEnabled: Boolean = false
 
     private val memberColors = listOf(
@@ -165,9 +195,31 @@ class FirestoreGameRepository(
         }
     }
 
+    private fun detachActiveHydrationListeners() {
+        activeMembersRegistration?.remove()
+        activeMembersRegistration = null
+        activeTeamsRegistration?.remove()
+        activeTeamsRegistration = null
+        activeMissionsRegistration?.remove()
+        activeMissionsRegistration = null
+        activeRewardsRegistration?.remove()
+        activeRewardsRegistration = null
+        trackedActiveGameId = null
+        latestActiveDto = null
+        latestActiveMembers = emptyList()
+        latestActiveTeams = emptyList()
+        latestActiveMissions = emptyList()
+        latestActiveRewards = emptyList()
+    }
+
     private fun detachUserListeners() {
         userGamesRegistration?.remove()
         userGamesRegistration = null
+        detachActiveHydrationListeners()
+        lastObservedTeamsByGame.clear()
+        lastObservedMissionsByGame.clear()
+        lastObservedRewardsByGame.clear()
+        lastObservedGameStatusById.clear()
         _activeGame.value = null
         _lobbyGame.value = null
         _pastGames.value = emptyList()
@@ -188,6 +240,8 @@ class FirestoreGameRepository(
 
     private fun attachUserGamesListener(uid: String) {
         userGamesRegistration?.remove()
+        detachActiveHydrationListeners()
+        listenerAttachedAtMillis = System.currentTimeMillis()
         val generation = ++userGamesFetchGeneration
         _syncState.value = SyncState.SYNCING
         _lastSyncError.value = null
@@ -215,7 +269,35 @@ class FirestoreGameRepository(
                 }.sortedByDescending { it.startTimeMillis }
 
                 _lobbyGame.value = sessions.firstOrNull { it.status == GameStatus.WAITING }
-                _activeGame.value = sessions.firstOrNull { it.status == GameStatus.ACTIVE }
+
+                val activeDto = rawDtos.firstOrNull {
+                    RemoteGameStatus.fromRaw(it.status).domainStatus == GameStatus.ACTIVE
+                }
+                if (activeDto != null) {
+                    ensureActiveGameHydrationListeners(activeDto, uid)
+                } else {
+                    detachActiveHydrationListeners()
+                    _activeGame.value = null
+                }
+
+                rawDtos.forEach { dto ->
+                    val domainStatus = RemoteGameStatus.fromRaw(dto.status).domainStatus
+                    val prevStatus = lastObservedGameStatusById[dto.id]
+                    if (prevStatus == GameStatus.ACTIVE &&
+                        (domainStatus == GameStatus.FINISHED || domainStatus == GameStatus.ABORTED)
+                    ) {
+                        val endedSession = dto.toDomainSession(
+                            currentUserUid = uid,
+                            members = if (dto.id == trackedActiveGameId) latestActiveMembers else emptyList(),
+                            teams = if (dto.id == trackedActiveGameId) latestActiveTeams else emptyList(),
+                            teamMissions = if (dto.id == trackedActiveGameId) latestActiveMissions else emptyList(),
+                            rewards = if (dto.id == trackedActiveGameId) latestActiveRewards else emptyList(),
+                        )
+                        dispatchGameEndedNotification(endedSession)
+                    }
+                    lastObservedGameStatusById[dto.id] = domainStatus
+                }
+
                 val initialPast = sessions.filter {
                     it.status == GameStatus.FINISHED || it.status == GameStatus.ABORTED
                 }
@@ -236,7 +318,17 @@ class FirestoreGameRepository(
                                     .mapNotNull { it.toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
                                 val teams = gameRef.collection("teams").get().await().documents
                                     .mapNotNull { it.toObject(GameTeamDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                                dto.toDomainSession(currentUserUid = uid, members = members, teams = teams)
+                                val missions = gameRef.collection("teamMissions").get().await().documents
+                                    .mapNotNull { it.toObject(TeamMissionDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                                val rewards = gameRef.collection("rewards").get().await().documents
+                                    .mapNotNull { it.toObject(TeamRewardDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                                dto.toDomainSession(
+                                    currentUserUid = uid,
+                                    members = members,
+                                    teams = teams,
+                                    teamMissions = missions,
+                                    rewards = rewards,
+                                )
                             }.getOrElse {
                                 dto.toDomainSession(currentUserUid = uid, members = emptyList(), teams = emptyList())
                             }
@@ -250,6 +342,267 @@ class FirestoreGameRepository(
                     }
                 }
             }
+    }
+
+    private fun ensureActiveGameHydrationListeners(activeDto: GameDto, uid: String) {
+        val gameId = activeDto.id
+        latestActiveDto = activeDto
+        if (trackedActiveGameId == gameId) {
+            emitHydratedActiveGame(uid)
+            return
+        }
+        detachActiveHydrationListeners()
+        trackedActiveGameId = gameId
+        latestActiveDto = activeDto
+        emitHydratedActiveGame(uid)
+
+        val gameRef = db.collection("games").document(gameId)
+        activeMembersRegistration = gameRef.collection("members")
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    handleFirestoreError(error, OperationType.LIST, "games/$gameId/members")
+                    return@addSnapshotListener
+                }
+                latestActiveMembers = snap?.documents.orEmpty().mapNotNull { doc ->
+                    doc.toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                emitHydratedActiveGame(uid)
+            }
+
+        activeTeamsRegistration = gameRef.collection("teams")
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    handleFirestoreError(error, OperationType.LIST, "games/$gameId/teams")
+                    return@addSnapshotListener
+                }
+                latestActiveTeams = snap?.documents.orEmpty().mapNotNull { doc ->
+                    doc.toObject(GameTeamDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                emitHydratedActiveGame(uid)
+            }
+
+        activeMissionsRegistration = gameRef.collection("teamMissions")
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    handleFirestoreError(error, OperationType.LIST, "games/$gameId/teamMissions")
+                    return@addSnapshotListener
+                }
+                latestActiveMissions = snap?.documents.orEmpty().mapNotNull { doc ->
+                    doc.toObject(TeamMissionDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                emitHydratedActiveGame(uid)
+            }
+
+        activeRewardsRegistration = gameRef.collection("rewards")
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    handleFirestoreError(error, OperationType.LIST, "games/$gameId/rewards")
+                    return@addSnapshotListener
+                }
+                latestActiveRewards = snap?.documents.orEmpty().mapNotNull { doc ->
+                    doc.toObject(TeamRewardDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                emitHydratedActiveGame(uid)
+            }
+    }
+
+    private fun emitHydratedActiveGame(uid: String) {
+        val dto = latestActiveDto ?: return
+        val session = dto.toDomainSession(
+            currentUserUid = uid,
+            members = latestActiveMembers,
+            teams = latestActiveTeams,
+            teamMissions = latestActiveMissions,
+            rewards = latestActiveRewards,
+        )
+        _activeGame.value = session
+        dispatchRealtimeNotifications(session)
+    }
+
+    private fun dispatchRealtimeNotifications(session: GameSession) {
+        val me = session.currentUser ?: return
+        val prefs = notificationPrefsProvider()
+        val prevTeams = lastObservedTeamsByGame[session.id].orEmpty()
+        val currentTeamsById = session.teams.associateBy { it.teamId }
+
+        if (session.status == GameStatus.ACTIVE) {
+            // 1) 逃走者：自チームに未処理の確保依頼がある場合は通知（復帰時も未通知のものを確実に通知）
+            session.pendingCaptureRequestForCurrentUserTeam?.let { pendingTeam ->
+                val reqTs = pendingTeam.captureRequestedAtMillis ?: 0L
+                val event = GameEvent(
+                    id = "cap_req_${session.id}_${pendingTeam.teamId}_$reqTs",
+                    gameId = session.id,
+                    type = GameEventType.CAPTURE_REQUESTED,
+                    title = "確保確認（${pendingTeam.teamName}）",
+                    description = "${pendingTeam.captureRequestedByPlayerName ?: "鬼"} から確保確認が届いています。",
+                    timestampMillis = reqTs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    actorPlayerId = pendingTeam.captureRequestedByPlayerId,
+                    targetTeamId = pendingTeam.teamId,
+                )
+                notificationHelper.notifyGameEvent(event, prefs, isUrgentCapture = true)
+            }
+
+            // 2) 鬼：対象チームが確保を拒否したリアルタイム通知
+            if (me.role == PlayerRole.ONI) {
+                session.runnerTeams.filter { it.isCaptureRequestRejected }.forEach { rejectedTeam ->
+                    val rejAt = rejectedTeam.captureRejectedAtMillis ?: 0L
+                    val prevTeam = prevTeams[rejectedTeam.teamId]
+                    val transitionedFromPending = prevTeam?.captureRequestStatus == CaptureRequestStatus.PENDING
+                    val isFresh = rejAt >= listenerAttachedAtMillis - 10_000L
+                    if (transitionedFromPending || isFresh) {
+                        val event = GameEvent(
+                            id = "cap_rej_${session.id}_${rejectedTeam.teamId}_$rejAt",
+                            gameId = session.id,
+                            type = GameEventType.CAPTURE_REJECTED,
+                            title = "${rejectedTeam.teamName}が確保を拒否",
+                            description = "${rejectedTeam.captureRejectedByPlayerName ?: "逃走者"} が確保依頼を拒否しました。",
+                            timestampMillis = rejAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                            actorPlayerId = rejectedTeam.captureRejectedByPlayerId,
+                            targetTeamId = rejectedTeam.teamId,
+                        )
+                        notificationHelper.notifyGameEvent(event, prefs, isUrgentCapture = false)
+                    }
+                }
+            }
+        }
+
+        // 3) チーム確保確定のリアルタイム通知
+        session.runnerTeams.filter { it.isCaptured }.forEach { capturedTeam ->
+            val prevTeam = prevTeams[capturedTeam.teamId]
+            val capAt = capturedTeam.capturedAtMillis ?: 0L
+            val newlyCaptured = prevTeam != null && !prevTeam.isCaptured
+            val isFresh = capAt >= listenerAttachedAtMillis - 10_000L
+            if (newlyCaptured || isFresh) {
+                val event = GameEvent(
+                    id = "cap_conf_${session.id}_${capturedTeam.teamId}_$capAt",
+                    gameId = session.id,
+                    type = GameEventType.PLAYER_CAPTURED,
+                    title = "${capturedTeam.teamName}の確保が確定",
+                    description = "${capturedTeam.teamName} が確保されました。",
+                    timestampMillis = capAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    targetTeamId = capturedTeam.teamId,
+                    capturedMemberIds = capturedTeam.memberIds,
+                )
+                val capturedMembers = session.participants.filter { it.id in capturedTeam.memberIds }
+                notificationHelper.notifyTeamCapture(event, capturedMembers, session.participants, prefs)
+            }
+        }
+
+        // 4) ミッション発行・達成・報酬のリアルタイム通知
+        val allMissions = (session.activeMissions + session.completedMissions)
+        val currentMissionsById = allMissions.associateBy { it.id }
+        val prevMissions = lastObservedMissionsByGame[session.id]
+        val currentRewardsById = session.earnedRewards.associateBy { it.id }
+        val prevRewards = lastObservedRewardsByGame[session.id]
+
+        if (session.status == GameStatus.ACTIVE) {
+            allMissions.forEach { mission ->
+                val prev = prevMissions?.get(mission.id)
+                val isOwnTeam = me.teamId != null && mission.teamId == me.teamId
+                val isNewlyIssued = mission.status == MissionStatus.ACTIVE &&
+                    ((prevMissions != null && prev == null) ||
+                        (prevMissions == null && mission.issuedAtMillis >= listenerAttachedAtMillis - 10_000L))
+                if (isNewlyIssued && isOwnTeam) {
+                    val event = GameEvent(
+                        id = "mis_iss_${session.id}_${mission.id}",
+                        gameId = session.id,
+                        type = GameEventType.MISSION_ISSUED,
+                        title = "新ミッション：${mission.title}",
+                        description = "${mission.teamName ?: "逃走者チーム"} 宛のミッション（目標: ${mission.targetStationName}）",
+                        timestampMillis = mission.issuedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                        targetTeamId = mission.teamId,
+                    )
+                    notificationHelper.notifyGameEvent(event, prefs, isUrgentCapture = false)
+                }
+
+                val compAt = mission.completedAtMillis ?: 0L
+                val newlyCompleted = mission.status == MissionStatus.COMPLETED && (
+                    (prev != null && prev.status != MissionStatus.COMPLETED) ||
+                        (prev == null && prevMissions != null) ||
+                        (prevMissions == null && compAt >= listenerAttachedAtMillis - 10_000L)
+                    )
+                if (newlyCompleted) {
+                    val event = GameEvent(
+                        id = "mis_cmp_${session.id}_${mission.id}",
+                        gameId = session.id,
+                        type = GameEventType.MISSION_COMPLETED,
+                        title = "ミッション達成：${mission.title}",
+                        description = "${mission.teamName ?: "逃走者チーム"}（${mission.completedByPlayerName ?: "逃走者"}）が達成しました。",
+                        timestampMillis = compAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                        actorPlayerId = mission.completedByPlayerId,
+                        targetTeamId = mission.teamId,
+                    )
+                    notificationHelper.notifyGameEvent(event, prefs, isUrgentCapture = false)
+                }
+            }
+
+            session.earnedRewards.forEach { reward ->
+                val prev = prevRewards?.get(reward.id)
+                val isOwnTeam = me.teamId != null && reward.teamId == me.teamId
+                val newlyUsed = reward.lastUsedAtMillis != null &&
+                    (prev == null || prev.remainingUses > reward.remainingUses) &&
+                    ((prevRewards != null) || reward.lastUsedAtMillis >= listenerAttachedAtMillis - 10_000L)
+                if (newlyUsed && isOwnTeam) {
+                    val event = GameEvent(
+                        id = "rew_use_${session.id}_${reward.id}_${reward.remainingUses}",
+                        gameId = session.id,
+                        type = GameEventType.REWARD_USED,
+                        title = "報酬発動：${reward.title}",
+                        description = "${reward.lastUsedByPlayerName ?: "メンバー"} が ${reward.teamName ?: "チーム"} の報酬を使用しました。",
+                        timestampMillis = reward.lastUsedAtMillis ?: System.currentTimeMillis(),
+                        actorPlayerId = reward.lastUsedByPlayerId,
+                        targetTeamId = reward.teamId,
+                    )
+                    notificationHelper.notifyGameEvent(event, prefs, isUrgentCapture = false)
+                }
+            }
+        }
+
+        // 5) ゲーム終了・引き分け遷移のリアルタイム通知
+        val prevStatus = lastObservedGameStatusById[session.id]
+        if (prevStatus == GameStatus.ACTIVE &&
+            (session.status == GameStatus.FINISHED || session.status == GameStatus.ABORTED)
+        ) {
+            dispatchGameEndedNotification(session)
+        }
+
+        lastObservedTeamsByGame[session.id] = currentTeamsById
+        lastObservedMissionsByGame[session.id] = currentMissionsById
+        lastObservedRewardsByGame[session.id] = currentRewardsById
+        lastObservedGameStatusById[session.id] = session.status
+    }
+
+    private fun dispatchGameEndedNotification(session: GameSession) {
+        val eventType = if (session.status == GameStatus.ABORTED) {
+            GameEventType.GAME_ABORTED
+        } else {
+            GameEventType.GAME_ENDED
+        }
+        val endTs = session.actualEndTimeMillis ?: System.currentTimeMillis()
+        val event = GameEvent(
+            id = "game_end_${session.id}_${session.status.name}",
+            gameId = session.id,
+            type = eventType,
+            title = session.victoryMessage(),
+            description = "${session.title} が終了しました。",
+            timestampMillis = endTs,
+        )
+        notificationHelper.notifyGameEvent(event, notificationPrefsProvider(), isUrgentCapture = true)
+    }
+
+    override suspend fun refreshActiveGameOnResume() {
+        val uid = authGateway.authState.value.uid
+        if (!isRepositoryEnabled || uid.isNullOrBlank()) return
+        val targetGameId = _activeGame.value?.id ?: trackedActiveGameId ?: return
+        runCatching {
+            val session = fetchGameSessionOnce(targetGameId, uid, preferServer = true).getOrNull() ?: return@runCatching
+            if (session.status == GameStatus.ACTIVE) {
+                _activeGame.value = session
+            } else {
+                _activeGame.value = null
+            }
+            dispatchRealtimeNotifications(session)
+        }
     }
 
     override fun observeGameById(gameId: String): Flow<GameSession?> {
@@ -310,8 +663,50 @@ class FirestoreGameRepository(
             awaitClose { reg.remove() }
         }
 
-        return combine(gameFlow, membersFlow, teamsFlow) { gameDto, members, teams ->
-            gameDto?.toDomainSession(currentUserUid = uid, members = members, teams = teams)
+        val missionsFlow = callbackFlow<List<TeamMissionDto>> {
+            val path = "games/$gameId/teamMissions"
+            val reg = db.collection("games").document(gameId).collection("teamMissions")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        handleFirestoreError(error, OperationType.LIST, path)
+                        trySend(emptyList())
+                        return@addSnapshotListener
+                    }
+                    val list = snapshot?.documents.orEmpty().mapNotNull { doc ->
+                        doc.toObject(TeamMissionDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    }
+                    trySend(list)
+                }
+            awaitClose { reg.remove() }
+        }
+
+        val rewardsFlow = callbackFlow<List<TeamRewardDto>> {
+            val path = "games/$gameId/rewards"
+            val reg = db.collection("games").document(gameId).collection("rewards")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        handleFirestoreError(error, OperationType.LIST, path)
+                        trySend(emptyList())
+                        return@addSnapshotListener
+                    }
+                    val list = snapshot?.documents.orEmpty().mapNotNull { doc ->
+                        doc.toObject(TeamRewardDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    }
+                    trySend(list)
+                }
+            awaitClose { reg.remove() }
+        }
+
+        return combine(gameFlow, membersFlow, teamsFlow, missionsFlow, rewardsFlow) { gameDto, members, teams, missions, rewards ->
+            gameDto?.toDomainSession(
+                currentUserUid = uid,
+                members = members,
+                teams = teams,
+                teamMissions = missions,
+                rewards = rewards,
+            )?.also {
+                dispatchRealtimeNotifications(it)
+            }
         }.flatMapLatest { baseSession ->
             if (baseSession == null) {
                 return@flatMapLatest flowOf(null)
@@ -382,7 +777,24 @@ class FirestoreGameRepository(
                     flowOf(emptyMap())
                 }
 
-            combine(publishedSnapshotsFlow, teamLiveFlow) { rawSnapshots, liveByUid ->
+            val nowMs = System.currentTimeMillis()
+            val revealUntilMs = baseSession.effectiveOniRevealedUntilMillis(myTeamId)
+            val canReadOniLocations = baseSession.status == GameStatus.ACTIVE && (
+                me?.role == PlayerRole.ONI ||
+                    (me?.role == PlayerRole.RUNNER &&
+                        myTeamId != null &&
+                        !(baseSession.teams.firstOrNull { it.teamId == myTeamId }?.isCaptured ?: true) &&
+                        revealUntilMs != null &&
+                        revealUntilMs > nowMs)
+                )
+            val oniLiveFlow: Flow<Map<String, TeamLiveLocationDto>> =
+                if (canReadOniLocations) {
+                    observeOniLiveLocations(gameId)
+                } else {
+                    flowOf(emptyMap())
+                }
+
+            combine(publishedSnapshotsFlow, teamLiveFlow, oniLiveFlow) { rawSnapshots, liveByUid, oniLiveByUid ->
                 val withRawSnaps = baseSession.copy(publishedSnapshots = rawSnapshots)
                 val visibleSnaps = if (me?.role == PlayerRole.ONI) {
                     filterVisiblePublishedSnapshotsForOni(withRawSnaps)
@@ -391,28 +803,28 @@ class FirestoreGameRepository(
                 }
                 val withSnaps = withRawSnaps.copy(publishedSnapshots = visibleSnaps)
                 val refreshedNextPublish = computeNextPublishAtMillis(withSnaps, uid)
-                val updatedParticipants = if (liveByUid.isEmpty() || myTeamId.isNullOrBlank()) {
-                    withSnaps.participants
-                } else {
-                    withSnaps.participants.map { p ->
-                        val live = liveByUid[p.id]
-                        if (p.teamId == myTeamId &&
-                            live != null &&
-                            live.recordedAtMillis > 0L &&
-                            live.latitude in -85.0..85.0 &&
-                            live.longitude in -180.0..180.0 &&
-                            !(live.latitude == 0.0 && live.longitude == 0.0)
-                        ) {
-                            val (mx, my) = locationRepository.latLngToNormalizedMap(live.latitude, live.longitude)
-                            p.copy(
-                                latitude = live.latitude,
-                                longitude = live.longitude,
-                                mapX = mx,
-                                mapY = my,
-                                currentStationName = TokyoTransitCatalog.nearestAreaLabel(live.latitude, live.longitude),
-                            )
-                        } else p
-                    }
+                val revealStillValid = me?.role == PlayerRole.ONI ||
+                    ((withSnaps.effectiveOniRevealedUntilMillis(myTeamId) ?: 0L) > System.currentTimeMillis())
+
+                val updatedParticipants = withSnaps.participants.map { p ->
+                    val teamLive = if (myTeamId != null && p.teamId == myTeamId) liveByUid[p.id] else null
+                    val oniLive = if (revealStillValid && p.role == PlayerRole.ONI) oniLiveByUid[p.id] else null
+                    val live = teamLive ?: oniLive
+                    if (live != null &&
+                        live.recordedAtMillis > 0L &&
+                        live.latitude in -85.0..85.0 &&
+                        live.longitude in -180.0..180.0 &&
+                        !(live.latitude == 0.0 && live.longitude == 0.0)
+                    ) {
+                        val (mx, my) = locationRepository.latLngToNormalizedMap(live.latitude, live.longitude)
+                        p.copy(
+                            latitude = live.latitude,
+                            longitude = live.longitude,
+                            mapX = mx,
+                            mapY = my,
+                            currentStationName = TokyoTransitCatalog.nearestAreaLabel(live.latitude, live.longitude),
+                        )
+                    } else p
                 }
                 withSnaps.copy(
                     participants = updatedParticipants,
@@ -445,6 +857,25 @@ class FirestoreGameRepository(
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     handleFirestoreError(error, OperationType.LIST, path)
+                    trySend(emptyMap())
+                    return@addSnapshotListener
+                }
+                val byUid = snapshot?.documents.orEmpty()
+                    .mapNotNull { it.toObject(TeamLiveLocationDto::class.java) }
+                    .associateBy { it.uid.ifBlank { it.id } }
+                trySend(byUid)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    private fun observeOniLiveLocations(
+        gameId: String,
+    ): Flow<Map<String, TeamLiveLocationDto>> = callbackFlow {
+        val path = "games/$gameId/oniLocations"
+        val reg = db.collection("games").document(gameId).collection("oniLocations")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    // 探知時間切れに伴う PERMISSION_DENIED 等は安全に空マップでフォールバック
                     trySend(emptyMap())
                     return@addSnapshotListener
                 }
@@ -568,6 +999,7 @@ class FirestoreGameRepository(
                     "autoRunnerTeamCount" to safeAutoRunnerTeams,
                     "memberCount" to 1,
                     "memberUids" to listOf(uid),
+                    "missionTemplates" to buildMissionTemplatesForDraft(draft),
                     "rules" to draft.rules.toFirestoreMap(),
                 )
 
@@ -1072,6 +1504,7 @@ class FirestoreGameRepository(
         autoRunnerTeamCount: Int,
         roleAssignmentMode: RoleAssignmentMode,
         rules: GameRuleConfig,
+        missionTemplates: List<MissionItem>?,
     ): Result<GameSession> {
         val uid = requireAuthenticatedUid().getOrElse { return Result.failure(it) }
         val scheduleCheck = validateGameSchedule(startTimeMillis, endTimeMillis)
@@ -1097,25 +1530,33 @@ class FirestoreGameRepository(
             val safeAutoOni = autoOniTeamCount.coerceIn(MIN_TEAM_COUNT, MAX_TEAM_COUNT)
             val safeAutoRunner = autoRunnerTeamCount.coerceIn(MIN_TEAM_COUNT, MAX_TEAM_COUNT)
 
+            val updateMap = buildMap<String, Any> {
+                put("gameName", title.trim().ifBlank { gameDto.gameName }.take(80))
+                put("areaLabel", areaLabel.trim().ifBlank { gameDto.areaLabel }.take(100))
+                put("startAt", Timestamp(Date(startTimeMillis)))
+                put("endAt", Timestamp(Date(endTimeMillis)))
+                put("maxPlayers", safeMax)
+                put("oniCount", safeOni)
+                put("runnerCount", safeRunner)
+                put("teamFormationMode", teamFormationMode.name)
+                put("autoOniTeamCount", safeAutoOni)
+                put("autoRunnerTeamCount", safeAutoRunner)
+                put("roleAssignmentMode", roleAssignmentMode.name)
+                put("rules", rules.toFirestoreMap())
+                put("updatedAt", FieldValue.serverTimestamp())
+                if (missionTemplates != null) {
+                    put(
+                        "missionTemplates",
+                        missionTemplates
+                            .distinctBy { it.templateId.ifBlank { it.id } }
+                            .take(30)
+                            .map { it.toFirestoreTemplateMap() },
+                    )
+                }
+            }
+
             val batch = db.batch()
-            batch.update(
-                db.document(path),
-                mapOf(
-                    "gameName" to title.trim().ifBlank { gameDto.gameName }.take(80),
-                    "areaLabel" to areaLabel.trim().ifBlank { gameDto.areaLabel }.take(100),
-                    "startAt" to Timestamp(Date(startTimeMillis)),
-                    "endAt" to Timestamp(Date(endTimeMillis)),
-                    "maxPlayers" to safeMax,
-                    "oniCount" to safeOni,
-                    "runnerCount" to safeRunner,
-                    "teamFormationMode" to teamFormationMode.name,
-                    "autoOniTeamCount" to safeAutoOni,
-                    "autoRunnerTeamCount" to safeAutoRunner,
-                    "roleAssignmentMode" to roleAssignmentMode.name,
-                    "rules" to rules.toFirestoreMap(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                ),
-            )
+            batch.update(db.document(path), updateMap)
             batch.update(
                 db.collection("joinCodes").document(gameDto.joinCode),
                 mapOf(
@@ -1293,6 +1734,45 @@ class FirestoreGameRepository(
                     "updatedAt" to FieldValue.serverTimestamp(),
                 ),
             )
+
+            if (sessionForDates.rules.missionRule.missionsEnabled) {
+                val templatePool = sessionForDates.missionTemplates.ifEmpty {
+                    TokyoTransitCatalog.defaultMissionPool()
+                }
+                val missionRule = sessionForDates.rules.missionRule
+                val nowMs = System.currentTimeMillis()
+                val deadlineMs = nowMs + missionRule.issueIntervalMinutes.coerceAtLeast(1) * 60_000L
+                teamDocs.filter { it.role == PlayerRole.RUNNER && it.memberIds.isNotEmpty() && !it.isCaptured }
+                    .forEach { team ->
+                        val tpl = selectNextMissionTemplate(
+                            pool = templatePool,
+                            alreadyIssuedForTeam = emptyList(),
+                            issuedCount = 0,
+                            selectionMethod = missionRule.selectionMethod,
+                            rewardDrawMode = missionRule.rewardDrawMode,
+                        )
+                        val missionDocId = "tm_${team.teamId}_0"
+                        batch.set(
+                            gameRef.collection("teamMissions").document(missionDocId),
+                            buildTeamMissionCreateMap(
+                                missionDocId = missionDocId,
+                                gameId = gameId,
+                                teamId = team.teamId,
+                                teamName = team.teamName,
+                                template = tpl,
+                                deadlineMs = deadlineMs,
+                            ),
+                        )
+                        batch.update(
+                            gameRef.collection("teams").document(team.teamId),
+                            mapOf(
+                                "issuedMissionCount" to 1,
+                                "updatedAt" to FieldValue.serverTimestamp(),
+                            ),
+                        )
+                    }
+            }
+
             batch.commit().await()
 
             val activeSession = fetchGameSessionOnce(gameId, uid).getOrThrow()
@@ -1393,17 +1873,365 @@ class FirestoreGameRepository(
 
     private val publishMutex = kotlinx.coroutines.sync.Mutex()
 
-    override suspend fun reportMissionComplete(gameId: String, missionId: String, proofPhotoUri: String?): Result<GameSession> =
-        Result.failure(IllegalStateException("オンラインモードではミッション達成のサーバー確定は現在未対応です。"))
+    override suspend fun reportMissionComplete(
+        gameId: String,
+        missionId: String,
+        proofPhotoUri: String?,
+    ): Result<GameSession> {
+        val uid = requireAuthenticatedUid().getOrElse { return Result.failure(it) }
+        if (_simulatedOffline.value) {
+            return Result.failure(IllegalStateException("オフライン状態：ミッション達成はオンライン復帰後に確定してください。"))
+        }
+        val path = "games/$gameId/teamMissions/$missionId"
+        return try {
+            val gameRef = db.collection("games").document(gameId)
+            val callerMemberRef = gameRef.collection("members").document(uid)
+            val missionRef = gameRef.collection("teamMissions").document(missionId)
 
-    override suspend fun issueNextMission(gameId: String): Result<GameSession> =
-        Result.failure(IllegalStateException("オンラインモードではミッション発行は現在未対応です。"))
+            db.runTransaction { transaction ->
+                val gameDto = transaction.get(gameRef)
+                    .toObject(GameDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲームが見つかりません。")
+                val callerMemberDto = transaction.get(callerMemberRef)
+                    .toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲーム参加者情報が見つかりません。")
+                val missionDto = transaction.get(missionRef)
+                    .toObject(TeamMissionDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("指定されたミッションが見つかりません。")
 
-    override suspend fun useReward(gameId: String, rewardId: String): Result<GameSession> =
-        Result.failure(IllegalStateException("オンラインモードでは報酬使用のサーバー確定は現在未対応です。"))
+                if (gameDto.status != RemoteGameStatus.RUNNING.name) {
+                    throw IllegalStateException("ゲーム終了後はミッション達成を報告できません。")
+                }
+                val missionRule = gameDto.toDomainRules().missionRule
+                if (!missionRule.missionsEnabled) {
+                    throw IllegalStateException("このゲームではミッション機能が無効です。")
+                }
+                if (parseRoleRaw(callerMemberDto.role) != PlayerRole.RUNNER) {
+                    throw IllegalStateException("ミッション達成報告は逃走者チームのみ実行できます。")
+                }
+
+                val teamId = missionDto.teamId.ifBlank {
+                    throw IllegalStateException("対象チーム情報が見つかりません。")
+                }
+                val teamRef = gameRef.collection("teams").document(teamId)
+                val teamDto = transaction.get(teamRef)
+                    .toObject(GameTeamDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("対象チームが見つかりません。")
+
+                if (parseRoleRaw(teamDto.role) != PlayerRole.RUNNER || teamDto.status == "CAPTURED") {
+                    throw IllegalStateException("確保済みのチームはミッション達成を報告できません。")
+                }
+                if (uid !in teamDto.memberUids) {
+                    throw IllegalStateException("自チームのミッションのみ達成報告できます。")
+                }
+
+                val parsedMissionStatus = parseMissionStatusRaw(missionDto.status)
+                if (parsedMissionStatus == MissionStatus.COMPLETED) {
+                    if (missionDto.completedByUid == uid) {
+                        return@runTransaction false
+                    }
+                    throw IllegalStateException("このミッションは既に ${missionDto.completedByName ?: "チームメンバー"} が達成済みです。")
+                }
+                if (parsedMissionStatus != MissionStatus.ACTIVE) {
+                    throw IllegalStateException("このミッションは期限切れ等のため報告できません。")
+                }
+
+                val rewardId = "rew_$missionId"
+                val rewardRef = gameRef.collection("rewards").document(rewardId)
+                val rewardAlreadyExists = if (missionRule.rewardsEnabled) {
+                    transaction.get(rewardRef).exists()
+                } else {
+                    false
+                }
+
+                val missionUpdate = buildMap<String, Any> {
+                    put("status", MissionStatus.COMPLETED.name)
+                    put("completedByUid", uid)
+                    put("completedByName", callerMemberDto.displayName.ifBlank { "逃走者" }.take(40))
+                    put("completedAt", FieldValue.serverTimestamp())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                    proofPhotoUri?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        put("proofPhotoUri", it.take(500))
+                    }
+                    if (missionRule.rewardsEnabled) {
+                        put("rewardId", rewardId)
+                    }
+                }
+                transaction.update(missionRef, missionUpdate)
+
+                if (missionRule.rewardsEnabled && !rewardAlreadyExists) {
+                    val rewardType = parseRewardTypeRaw(missionDto.rewardType)
+                    val rewardTitle = missionDto.customRewardLabel?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: rewardType.titleJa
+                    transaction.set(
+                        rewardRef,
+                        mapOf(
+                            "rewardId" to rewardId,
+                            "gameId" to gameId,
+                            "teamId" to teamId,
+                            "teamName" to teamDto.teamName.ifBlank { missionDto.teamName }.ifBlank { "逃走者チーム" }.take(60),
+                            "sourceMissionDocId" to missionId,
+                            "sourceMissionTitle" to missionDto.title.ifBlank { "ミッション" }.take(80),
+                            "type" to rewardType.name,
+                            "title" to rewardTitle.take(80),
+                            "description" to rewardType.descriptionJa.take(300),
+                            "remainingUses" to rewardType.defaultUses,
+                            "maxUses" to rewardType.defaultUses,
+                            "status" to RewardStatus.AVAILABLE.name,
+                            "grantedAt" to FieldValue.serverTimestamp(),
+                            "grantedByUid" to uid,
+                            "effectConsumed" to false,
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        ),
+                    )
+                }
+                true
+            }.await()
+
+            val updated = fetchGameSessionOnce(gameId, uid).getOrThrow()
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(IllegalStateException(toJapaneseFirestoreErrorMessage(e, "ミッション達成の同期に失敗しました"), e))
+        }
+    }
+
+    override suspend fun issueNextMission(gameId: String): Result<GameSession> {
+        val uid = requireAuthenticatedUid().getOrElse { return Result.failure(it) }
+        if (_simulatedOffline.value) {
+            return Result.failure(IllegalStateException("オフライン状態：ミッション受領はオンライン復帰後に実行してください。"))
+        }
+        val path = "games/$gameId/teamMissions"
+        return try {
+            val gameRef = db.collection("games").document(gameId)
+            val callerSnap = gameRef.collection("members").document(uid).get().await()
+            val preCaller = callerSnap.toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?: return Result.failure(IllegalStateException("ゲーム参加者情報が見つかりません。"))
+            if (parseRoleRaw(preCaller.role) != PlayerRole.RUNNER) {
+                return Result.failure(IllegalStateException("ミッション受領は逃走者チームのみ実行できます。"))
+            }
+            val teamId = preCaller.teamId?.takeIf { it.isNotBlank() }
+                ?: return Result.failure(IllegalStateException("所属チームが見つかりません。"))
+
+            val existingTeamMissions = gameRef.collection("teamMissions")
+                .whereEqualTo("teamId", teamId)
+                .get()
+                .await()
+                .documents
+                .mapNotNull { it.toObject(TeamMissionDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .map { it.toDomainMission() }
+
+            val activeMissionRefs = existingTeamMissions
+                .filter { it.status == MissionStatus.ACTIVE }
+                .map { gameRef.collection("teamMissions").document(it.id) }
+
+            db.runTransaction { transaction ->
+                val gameDto = transaction.get(gameRef)
+                    .toObject(GameDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲームが見つかりません。")
+                val callerDto = transaction.get(gameRef.collection("members").document(uid))
+                    .toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲーム参加者情報が見つかりません。")
+                val teamRef = gameRef.collection("teams").document(teamId)
+                val teamDto = transaction.get(teamRef)
+                    .toObject(GameTeamDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("対象チームが見つかりません。")
+
+                if (gameDto.status != RemoteGameStatus.RUNNING.name) {
+                    throw IllegalStateException("ゲーム終了後は新しいミッションを受領できません。")
+                }
+                val missionRule = gameDto.toDomainRules().missionRule
+                if (!missionRule.missionsEnabled) {
+                    throw IllegalStateException("このゲームではミッション機能が無効です。")
+                }
+                if (parseRoleRaw(callerDto.role) != PlayerRole.RUNNER ||
+                    parseRoleRaw(teamDto.role) != PlayerRole.RUNNER ||
+                    teamDto.status == "CAPTURED" ||
+                    uid !in teamDto.memberUids
+                ) {
+                    throw IllegalStateException("生存中の逃走者チームメンバーのみ次のミッションを受領できます。")
+                }
+
+                val liveActiveCount = activeMissionRefs.count { ref ->
+                    val dto = transaction.get(ref)
+                        .toObject(TeamMissionDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    dto != null && parseMissionStatusRaw(dto.status) == MissionStatus.ACTIVE
+                }
+                val maxConcurrent = missionRule.maxConcurrentMissions.coerceAtLeast(1)
+                if (liveActiveCount >= maxConcurrent) {
+                    throw IllegalStateException("同時進行ミッション上限（${maxConcurrent}件）に達しています。進行中のミッションを達成してから次を受領してください。")
+                }
+
+                val nextSeq = teamDto.issuedMissionCount.coerceAtLeast(0)
+                val missionDocId = "tm_${teamId}_$nextSeq"
+                val newMissionRef = gameRef.collection("teamMissions").document(missionDocId)
+                if (transaction.get(newMissionRef).exists()) {
+                    return@runTransaction false
+                }
+
+                val templatePool = gameDto.missionTemplates.mapIndexed { idx, dto -> dto.toDomainTemplate(idx) }
+                    .ifEmpty { TokyoTransitCatalog.defaultMissionPool() }
+                val selectedTemplate = selectNextMissionTemplate(
+                    pool = templatePool,
+                    alreadyIssuedForTeam = existingTeamMissions,
+                    issuedCount = nextSeq,
+                    selectionMethod = missionRule.selectionMethod,
+                    rewardDrawMode = missionRule.rewardDrawMode,
+                )
+                val nowMs = System.currentTimeMillis()
+                val deadlineMs = nowMs + missionRule.issueIntervalMinutes.coerceAtLeast(1) * 60_000L
+
+                transaction.set(
+                    newMissionRef,
+                    buildTeamMissionCreateMap(
+                        missionDocId = missionDocId,
+                        gameId = gameId,
+                        teamId = teamId,
+                        teamName = teamDto.teamName.ifBlank { "逃走者チーム" },
+                        template = selectedTemplate,
+                        deadlineMs = deadlineMs,
+                    ),
+                )
+                transaction.update(
+                    teamRef,
+                    mapOf(
+                        "issuedMissionCount" to (nextSeq + 1),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                )
+                true
+            }.await()
+
+            val updated = fetchGameSessionOnce(gameId, uid).getOrThrow()
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(IllegalStateException(toJapaneseFirestoreErrorMessage(e, "次のミッション受領に失敗しました"), e))
+        }
+    }
+
+    override suspend fun useReward(gameId: String, rewardId: String): Result<GameSession> {
+        val uid = requireAuthenticatedUid().getOrElse { return Result.failure(it) }
+        if (_simulatedOffline.value) {
+            return Result.failure(IllegalStateException("オフライン状態：報酬使用はオンライン復帰後に確定してください。"))
+        }
+        val path = "games/$gameId/rewards/$rewardId"
+        return try {
+            val gameRef = db.collection("games").document(gameId)
+            val callerMemberRef = gameRef.collection("members").document(uid)
+            val rewardRef = gameRef.collection("rewards").document(rewardId)
+
+            db.runTransaction { transaction ->
+                val gameDto = transaction.get(gameRef)
+                    .toObject(GameDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲームが見つかりません。")
+                val callerMemberDto = transaction.get(callerMemberRef)
+                    .toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲーム参加者情報が見つかりません。")
+                val rewardDto = transaction.get(rewardRef)
+                    .toObject(TeamRewardDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("指定された報酬が見つかりません。")
+
+                if (gameDto.status != RemoteGameStatus.RUNNING.name) {
+                    throw IllegalStateException("ゲーム終了後は報酬を使用できません。")
+                }
+                if (parseRoleRaw(callerMemberDto.role) != PlayerRole.RUNNER) {
+                    throw IllegalStateException("報酬の使用は逃走者チームのみ実行できます。")
+                }
+
+                val teamId = rewardDto.teamId.ifBlank {
+                    throw IllegalStateException("対象チーム情報が見つかりません。")
+                }
+                val teamRef = gameRef.collection("teams").document(teamId)
+                val teamDto = transaction.get(teamRef)
+                    .toObject(GameTeamDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("対象チームが見つかりません。")
+
+                if (parseRoleRaw(teamDto.role) != PlayerRole.RUNNER || teamDto.status == "CAPTURED") {
+                    throw IllegalStateException("確保済みのチームは報酬を使用できません。")
+                }
+                if (uid !in teamDto.memberUids) {
+                    throw IllegalStateException("自チームに付与された報酬のみ使用できます。")
+                }
+                if (rewardDto.remainingUses <= 0) {
+                    throw IllegalStateException("この報酬はすでに使用済みです（二重使用はできません）。")
+                }
+
+                val rewardType = parseRewardTypeRaw(rewardDto.type)
+                val nowMs = System.currentTimeMillis()
+                val rules = gameDto.toDomainRules()
+                val intervalMs = rules.locationRule.publishIntervalMinutes.coerceAtLeast(1) * 60_000L
+                val lastPubMs = callerMemberDto.lastLocationPublishedAt?.toDate()?.time
+                    ?: gameDto.actualStartedAt?.toDate()?.time
+                    ?: gameDto.startAt?.toDate()?.time
+                    ?: nowMs
+                val normalNext = maxOf(lastPubMs + intervalMs, nowMs)
+
+                val effectUntilMs: Long? = when (rewardType) {
+                    RewardType.SKIP_NEXT_LOCATION_PUBLISH -> normalNext + intervalMs
+                    RewardType.DELAY_NEXT_PUBLISH_10M -> normalNext + 10 * 60_000L
+                    RewardType.GRACE_PERIOD_15M -> nowMs + 15 * 60_000L
+                    RewardType.REVEAL_ONI_LOCATION_ONCE -> nowMs + 3 * 60_000L
+                    RewardType.LIFT_TRANSIT_LIMIT_ONCE -> null
+                }
+
+                val newRemaining = rewardDto.remainingUses - 1
+                val newStatus = when {
+                    newRemaining > 0 -> RewardStatus.AVAILABLE.name
+                    effectUntilMs != null -> RewardStatus.ACTIVE_EFFECT.name
+                    else -> RewardStatus.EXHAUSTED.name
+                }
+
+                val rewardUpdates = buildMap<String, Any?> {
+                    put("remainingUses", newRemaining)
+                    put("status", newStatus)
+                    put("lastUsedByUid", uid)
+                    put("lastUsedByName", callerMemberDto.displayName.ifBlank { "逃走者" }.take(40))
+                    put("lastUsedAt", FieldValue.serverTimestamp())
+                    put("effectUntil", effectUntilMs?.let { Timestamp(Date(it)) })
+                    put("effectConsumed", effectUntilMs == null)
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                transaction.update(rewardRef, rewardUpdates)
+
+                if (rewardType == RewardType.REVEAL_ONI_LOCATION_ONCE && effectUntilMs != null) {
+                    transaction.update(
+                        teamRef,
+                        mapOf(
+                            "oniRevealUntil" to Timestamp(Date(effectUntilMs)),
+                            "lastEffectRewardId" to rewardId,
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        ),
+                    )
+                }
+                true
+            }.await()
+
+            val updated = fetchGameSessionOnce(gameId, uid).getOrThrow()
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(IllegalStateException(toJapaneseFirestoreErrorMessage(e, "報酬の使用に失敗しました"), e))
+        }
+    }
 
     override suspend fun requestCaptureTeam(gameId: String, teamId: String): Result<GameSession> {
         val uid = requireAuthenticatedUid().getOrElse { return Result.failure(it) }
+        if (_simulatedOffline.value) {
+            return Result.failure(IllegalStateException("オフライン状態：重要な操作はサーバー応答まで確定しません。"))
+        }
         val path = "games/$gameId/teams/$teamId"
         return try {
             val gameRef = db.collection("games").document(gameId)
@@ -1430,7 +2258,8 @@ class FirestoreGameRepository(
                 if (parseRoleRaw(teamDto.role) != PlayerRole.RUNNER || teamDto.status == "CAPTURED") {
                     throw IllegalStateException("有効な未確保の逃走者チームではありません。")
                 }
-                if (CaptureRequestStatus.fromRaw(teamDto.captureRequestStatus) == CaptureRequestStatus.PENDING) {
+                val reqStatus = CaptureRequestStatus.fromRaw(teamDto.captureRequestStatus)
+                if (reqStatus == CaptureRequestStatus.PENDING) {
                     throw IllegalStateException("${teamDto.teamName} には既に確保確認を送信済みです（確認待ち）。")
                 }
 
@@ -1460,6 +2289,9 @@ class FirestoreGameRepository(
 
     override suspend fun confirmCaptureTeam(gameId: String, teamId: String?): Result<GameSession> {
         val uid = requireAuthenticatedUid().getOrElse { return Result.failure(it) }
+        if (_simulatedOffline.value) {
+            return Result.failure(IllegalStateException("オフライン状態：重要な操作はサーバー応答まで確定しません。"))
+        }
         val gameRef = db.collection("games").document(gameId)
         return try {
             val allTeamRefs = gameRef.collection("teams").get().await().documents.map { it.reference }
@@ -1489,15 +2321,15 @@ class FirestoreGameRepository(
                     ?: throw IllegalStateException("指定されたチームが見つかりません。")
 
                 if (parseRoleRaw(callerMemberDto.role) != PlayerRole.RUNNER) {
-                    throw IllegalStateException("確保の確定は対象の逃走者チームの操作でのみ行えます。")
+                    throw IllegalStateException("確保の承認は対象の逃走者チームの操作でのみ行えます。")
                 }
                 if (uid !in teamDto.memberUids) {
-                    throw IllegalStateException("自チーム宛の確保確認のみ確定できます。")
+                    throw IllegalStateException("自チーム宛の確保確認のみ承認できます。")
                 }
                 if (parseRoleRaw(teamDto.role) != PlayerRole.RUNNER) {
                     throw IllegalStateException("有効な逃走者チームではありません。")
                 }
-                // 通信再送等による同一ユーザーの二重確認はべき等に成功扱い、他メンバー確定済み・終了済みは拒否
+                // 通信再送等による同一ユーザーの二重承認はべき等に成功扱い、他メンバー承認済み・終了済みは拒否
                 if (teamDto.status == "CAPTURED" || eventExists) {
                     if (teamDto.capturedConfirmedByUid == uid) {
                         return@runTransaction false
@@ -1507,7 +2339,11 @@ class FirestoreGameRepository(
                 if (gameDto.status != RemoteGameStatus.RUNNING.name) {
                     throw IllegalStateException("進行中のゲームのみ確保確認を承認できます。")
                 }
-                if (CaptureRequestStatus.fromRaw(teamDto.captureRequestStatus) != CaptureRequestStatus.PENDING) {
+                val reqStatus = CaptureRequestStatus.fromRaw(teamDto.captureRequestStatus)
+                if (reqStatus == CaptureRequestStatus.REJECTED) {
+                    throw IllegalStateException("この確保依頼はすでに拒否されています。")
+                }
+                if (reqStatus != CaptureRequestStatus.PENDING) {
                     throw IllegalStateException("鬼からの確保確認メッセージがまだ届いていません。")
                 }
 
@@ -1577,6 +2413,79 @@ class FirestoreGameRepository(
         }
     }
 
+    override suspend fun rejectCaptureTeam(gameId: String, teamId: String?): Result<GameSession> {
+        val uid = requireAuthenticatedUid().getOrElse { return Result.failure(it) }
+        if (_simulatedOffline.value) {
+            return Result.failure(IllegalStateException("オフライン状態：重要な操作はサーバー応答まで確定しません。"))
+        }
+        val gameRef = db.collection("games").document(gameId)
+        return try {
+            db.runTransaction { transaction ->
+                val gameDto = transaction.get(gameRef)
+                    .toObject(GameDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲームが見つかりません。")
+                val callerMemberDto = transaction.get(gameRef.collection("members").document(uid))
+                    .toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("ゲーム参加者情報が見つかりません。")
+
+                val targetTeamId = teamId ?: callerMemberDto.teamId
+                    ?: throw IllegalStateException("対象チームが指定されていません。")
+                val targetTeamRef = gameRef.collection("teams").document(targetTeamId)
+                val teamDto = transaction.get(targetTeamRef)
+                    .toObject(GameTeamDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("指定されたチームが見つかりません。")
+
+                if (parseRoleRaw(callerMemberDto.role) != PlayerRole.RUNNER) {
+                    throw IllegalStateException("確保の拒否は対象の逃走者チームの操作でのみ行えます。")
+                }
+                if (uid !in teamDto.memberUids) {
+                    throw IllegalStateException("自チーム宛の確保確認のみ拒否できます。")
+                }
+                if (parseRoleRaw(teamDto.role) != PlayerRole.RUNNER) {
+                    throw IllegalStateException("有効な逃走者チームではありません。")
+                }
+                if (teamDto.status == "CAPTURED") {
+                    throw IllegalStateException("${teamDto.teamName} は既に確保済みです。")
+                }
+                if (gameDto.status != RemoteGameStatus.RUNNING.name) {
+                    throw IllegalStateException("進行中のゲームのみ確保確認を拒否できます。")
+                }
+                val reqStatus = CaptureRequestStatus.fromRaw(teamDto.captureRequestStatus)
+                if (reqStatus == CaptureRequestStatus.REJECTED) {
+                    if (teamDto.captureRejectedByUid == uid) {
+                        return@runTransaction false
+                    }
+                    throw IllegalStateException("この確保依頼はすでに他メンバーによって拒否されています。")
+                }
+                if (reqStatus != CaptureRequestStatus.PENDING) {
+                    throw IllegalStateException("現在、未処理の確保依頼はありません。")
+                }
+
+                transaction.update(
+                    targetTeamRef,
+                    mapOf(
+                        "captureRequestStatus" to CaptureRequestStatus.REJECTED.name,
+                        "captureRejectedByUid" to uid,
+                        "captureRejectedByName" to callerMemberDto.displayName.ifBlank { "逃走者" }.take(40),
+                        "captureRejectedAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                )
+                true
+            }.await()
+
+            val updatedSession = fetchGameSessionOnce(gameId, uid).getOrThrow()
+            Result.success(updatedSession)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "games/$gameId/teams/${teamId ?: "unknown"}")
+            Result.failure(IllegalStateException(toJapaneseFirestoreErrorMessage(e, "確保依頼の拒否に失敗しました"), e))
+        }
+    }
+
     override suspend fun publishLocationSnapshotNow(gameId: String): Result<GameSession> {
         return publishLocationSnapshotIfDue(gameId, lastOnlineRecoveredAtMillis = 0L)
     }
@@ -1611,7 +2520,11 @@ class FirestoreGameRepository(
                 val myTeam = me.teamId?.let { tid -> session.teams.firstOrNull { it.teamId == tid } }
                 val teamId = myTeam?.teamId ?: me.teamId ?: "runner_$uid"
                 val teamName = myTeam?.teamName ?: me.name
-                val nearLabel = TokyoTransitCatalog.nearestAreaLabel(validPoint.latitude, validPoint.longitude)
+                val nearLabel = if (session.isGracePeriodActiveForTeam(teamId, now)) {
+                    "東京都区部（エリア表示のみ）"
+                } else {
+                    TokyoTransitCatalog.nearestAreaLabel(validPoint.latitude, validPoint.longitude)
+                }
 
                 val payload = mapOf(
                     "gameId" to gameId,
@@ -1720,6 +2633,37 @@ class FirestoreGameRepository(
         }
     }
 
+    suspend fun syncOniLiveLocation(point: GpsLogPoint) {
+        val uid = authGateway.authState.value.uid ?: return
+        if (_simulatedOffline.value) return
+        if (point.role != PlayerRole.ONI || point.teamId.isNullOrBlank() || point.gameId.isBlank()) return
+        if (point.latitude !in -85.0..85.0 || point.longitude !in -180.0..180.0 ||
+            (point.latitude == 0.0 && point.longitude == 0.0)
+        ) {
+            return
+        }
+        val path = "games/${point.gameId}/oniLocations/$uid"
+        try {
+            val payload = mapOf(
+                "uid" to uid,
+                "gameId" to point.gameId,
+                "displayName" to point.playerName.ifBlank { "鬼" }.take(40),
+                "teamId" to point.teamId,
+                "role" to PlayerRole.ONI.name,
+                "latitude" to point.latitude,
+                "longitude" to point.longitude,
+                "accuracyMeters" to point.accuracyMeters.toDouble(),
+                "recordedAtMillis" to point.recordedAtMillis,
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            db.document(path).set(payload, SetOptions.merge()).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+        }
+    }
+
     override suspend fun switchDemoPerspectiveRole(gameId: String): Result<GameSession> =
         Result.failure(IllegalStateException("オンラインモードではプレイヤー役割のテスト切替は無効です。"))
 
@@ -1800,20 +2744,43 @@ class FirestoreGameRepository(
         }
     }
 
-    private suspend fun fetchGameSessionOnce(gameId: String, currentUid: String): Result<GameSession> {
+    private suspend fun fetchGameSessionOnce(
+        gameId: String,
+        currentUid: String,
+        preferServer: Boolean = false,
+    ): Result<GameSession> {
         val gameRef = db.collection("games").document(gameId)
-        val gameSnap = gameRef.get().await()
+        val source = if (preferServer) {
+            com.google.firebase.firestore.Source.SERVER
+        } else {
+            com.google.firebase.firestore.Source.DEFAULT
+        }
+        val gameSnap = runCatching { gameRef.get(source).await() }.getOrElse { gameRef.get().await() }
         val gameDto = gameSnap.toObject(GameDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             ?: return Result.failure(IllegalStateException("ゲームデータが見つかりません。"))
-        val memberDocs = gameRef.collection("members").get().await().documents
+        val memberSnap = runCatching { gameRef.collection("members").get(source).await() }
+            .getOrElse { gameRef.collection("members").get().await() }
+        val memberDocs = memberSnap.documents
             .mapNotNull { it.toObject(GameMemberDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-        val teamDocs = gameRef.collection("teams").get().await().documents
+        val teamSnap = runCatching { gameRef.collection("teams").get(source).await() }
+            .getOrElse { gameRef.collection("teams").get().await() }
+        val teamDocs = teamSnap.documents
             .mapNotNull { it.toObject(GameTeamDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+        val missionSnap = runCatching { gameRef.collection("teamMissions").get(source).await() }
+            .getOrElse { gameRef.collection("teamMissions").get().await() }
+        val missionDocs = missionSnap.documents
+            .mapNotNull { it.toObject(TeamMissionDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+        val rewardSnap = runCatching { gameRef.collection("rewards").get(source).await() }
+            .getOrElse { gameRef.collection("rewards").get().await() }
+        val rewardDocs = rewardSnap.documents
+            .mapNotNull { it.toObject(TeamRewardDto::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
 
         val baseSession = gameDto.toDomainSession(
             currentUserUid = currentUid,
             members = memberDocs,
             teams = teamDocs,
+            teamMissions = missionDocs,
+            rewards = rewardDocs,
         )
         val me = baseSession.currentUser
         val targetUids = if (baseSession.status != GameStatus.ACTIVE) {
@@ -1853,7 +2820,53 @@ class FirestoreGameRepository(
                     ?.let { snapshotDocs.add(it) }
             }
         }
-        val withRaw = baseSession.copy(publishedSnapshots = snapshotDocs)
+
+        val nowMs = System.currentTimeMillis()
+        val myTeamId = me?.teamId
+        val revealActive = baseSession.status == GameStatus.ACTIVE && (
+            me?.role == PlayerRole.ONI ||
+                (me?.role == PlayerRole.RUNNER &&
+                    myTeamId != null &&
+                    !(baseSession.teams.firstOrNull { it.teamId == myTeamId }?.isCaptured ?: true) &&
+                    (baseSession.effectiveOniRevealedUntilMillis(myTeamId) ?: 0L) > nowMs)
+            )
+        val oniLocationsByUid = if (revealActive) {
+            runCatching {
+                gameRef.collection("oniLocations").get(source).await().documents
+                    .mapNotNull { it.toObject(TeamLiveLocationDto::class.java) }
+                    .associateBy { it.uid.ifBlank { it.id } }
+            }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+
+        val updatedParticipants = if (oniLocationsByUid.isEmpty()) {
+            baseSession.participants
+        } else {
+            baseSession.participants.map { p ->
+                val live = if (p.role == PlayerRole.ONI) oniLocationsByUid[p.id] else null
+                if (live != null &&
+                    live.recordedAtMillis > 0L &&
+                    live.latitude in -85.0..85.0 &&
+                    live.longitude in -180.0..180.0 &&
+                    !(live.latitude == 0.0 && live.longitude == 0.0)
+                ) {
+                    val (mx, my) = locationRepository.latLngToNormalizedMap(live.latitude, live.longitude)
+                    p.copy(
+                        latitude = live.latitude,
+                        longitude = live.longitude,
+                        mapX = mx,
+                        mapY = my,
+                        currentStationName = TokyoTransitCatalog.nearestAreaLabel(live.latitude, live.longitude),
+                    )
+                } else p
+            }
+        }
+
+        val withRaw = baseSession.copy(
+            participants = updatedParticipants,
+            publishedSnapshots = snapshotDocs,
+        )
         val visibleSnapshots = if (me?.role == PlayerRole.ONI) {
             filterVisiblePublishedSnapshotsForOni(withRaw)
         } else {
@@ -1865,5 +2878,79 @@ class FirestoreGameRepository(
         val merged = withRaw.copy(publishedSnapshots = visibleSnapshots)
         val refreshedNextPublish = computeNextPublishAtMillis(merged, currentUid)
         return Result.success(merged.copy(nextPublishAtMillis = refreshedNextPublish))
+    }
+
+    private fun buildMissionTemplatesForDraft(draft: CreateGameDraft): List<Map<String, Any>> {
+        val standardPool = TokyoTransitCatalog.defaultMissionPool()
+            .filter { it.id in draft.selectedStandardMissionIds }
+        val combined = (standardPool + draft.customMissions)
+            .distinctBy { it.templateId.ifBlank { it.id } }
+            .take(30)
+        return combined.map { it.toFirestoreTemplateMap() }
+    }
+
+    private fun selectNextMissionTemplate(
+        pool: List<MissionItem>,
+        alreadyIssuedForTeam: List<MissionItem>,
+        issuedCount: Int,
+        selectionMethod: MissionSelectionMethod,
+        rewardDrawMode: RewardDrawMode,
+    ): MissionItem {
+        val safePool = pool.ifEmpty { TokyoTransitCatalog.defaultMissionPool() }
+        val cycleIndex = alreadyIssuedForTeam.size / safePool.size
+        val usedInCurrentCycle = alreadyIssuedForTeam
+            .drop(cycleIndex * safePool.size)
+            .map { it.templateId.ifBlank { it.id } }
+            .toSet()
+        val unusedInCycle = safePool.filter { it.templateId.ifBlank { it.id } !in usedInCurrentCycle }
+            .ifEmpty { safePool }
+
+        val chosen = when (selectionMethod) {
+            MissionSelectionMethod.ORDERED_LIST -> safePool[issuedCount % safePool.size]
+            MissionSelectionMethod.NON_REPEATING_CYCLE -> unusedInCycle.first()
+            MissionSelectionMethod.RANDOM_POOL -> unusedInCycle.random()
+        }
+        val resolvedRewardType = if (rewardDrawMode == RewardDrawMode.RANDOM_POOL) {
+            RewardType.entries.random()
+        } else {
+            chosen.rewardType
+        }
+        return chosen.copy(rewardType = resolvedRewardType)
+    }
+
+    private fun buildTeamMissionCreateMap(
+        missionDocId: String,
+        gameId: String,
+        teamId: String,
+        teamName: String,
+        template: MissionItem,
+        deadlineMs: Long,
+    ): Map<String, Any> = buildMap {
+        put("missionDocId", missionDocId)
+        put(
+            "templateId",
+            template.templateId.ifBlank { template.id }
+                .replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
+                .ifBlank { "tpl" }
+                .take(120),
+        )
+        put("gameId", gameId)
+        put("teamId", teamId)
+        put("teamName", teamName.ifBlank { "逃走者チーム" }.take(60))
+        put("title", template.title.ifBlank { "ミッション" }.take(80))
+        put("description", template.description.take(300))
+        put("type", template.type.name)
+        put("targetStationName", template.targetStationName.ifBlank { "東京" }.take(60))
+        put("targetMapX", template.targetMapX.toDouble().coerceIn(0.0, 1.0))
+        put("targetMapY", template.targetMapY.toDouble().coerceIn(0.0, 1.0))
+        put("rewardType", template.rewardType.name)
+        template.customRewardLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("customRewardLabel", it.take(80))
+        }
+        put("isCustom", template.isCustom)
+        put("status", MissionStatus.ACTIVE.name)
+        put("issuedAt", FieldValue.serverTimestamp())
+        put("deadlineAt", Timestamp(Date(deadlineMs)))
+        put("updatedAt", FieldValue.serverTimestamp())
     }
 }

@@ -1087,3 +1087,609 @@ test("Stage 4 timeout & win/loss rules: non-host TIME_OVER allowed only after en
   );
 });
 
+test("Stage 4 capture rejection (PENDING -> REJECTED), Oni re-request (REJECTED -> PENDING), and role/team guards", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const past = new Date(Date.now() - 120_000);
+    await db.collection("games").doc("game_reject").set({
+      ...validGamePayload("game_reject", "555666", HOST_UID, [HOST_UID, RUNNER1_UID, RUNNER2_UID], -120_000, 3_600_000),
+      status: "RUNNING",
+      actualStartedAt: past,
+      oniCount: 1,
+      runnerCount: 2,
+    });
+    await db.collection("games").doc("game_reject").collection("members").doc(HOST_UID)
+      .set(validMemberPayload(HOST_UID, "Alice", "ONI", true, "team_oni"));
+    await db.collection("games").doc("game_reject").collection("members").doc(RUNNER1_UID)
+      .set(validMemberPayload(RUNNER1_UID, "Bob", "RUNNER", false, "team_solo_a"));
+    await db.collection("games").doc("game_reject").collection("members").doc(RUNNER2_UID)
+      .set(validMemberPayload(RUNNER2_UID, "Carol", "RUNNER", false, "team_solo_b"));
+    await db.collection("games").doc("game_reject").collection("teams").doc("team_oni").set({
+      teamId: "team_oni",
+      gameId: "game_reject",
+      teamName: "鬼チーム",
+      role: "ONI",
+      memberUids: [HOST_UID],
+      status: "ACTIVE",
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").set({
+      teamId: "team_solo_a",
+      gameId: "game_reject",
+      teamName: "ソロAチーム",
+      role: "RUNNER",
+      memberUids: [RUNNER1_UID],
+      status: "ACTIVE",
+      captureRequestStatus: "NONE",
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("games").doc("game_reject").collection("teams").doc("team_solo_b").set({
+      teamId: "team_solo_b",
+      gameId: "game_reject",
+      teamName: "ソロBチーム",
+      role: "RUNNER",
+      memberUids: [RUNNER2_UID],
+      status: "ACTIVE",
+      captureRequestStatus: "NONE",
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("joinCodes").doc("555666").set({
+      gameId: "game_reject",
+      hostUid: HOST_UID,
+      status: "RUNNING",
+      maxPlayers: 4,
+      memberCount: 3,
+      createdAt: past,
+      updatedAt: past,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(HOST_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(RUNNER1_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(RUNNER2_UID).firestore();
+  const outsiderDb = testEnv.authenticatedContext(OUTSIDER_UID).firestore();
+  const recentTs = () => new Date(Date.now() - 400);
+
+  // Runner cannot reject when status is NONE
+  await assertFails(
+    bobDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "REJECTED",
+      captureRejectedByUid: RUNNER1_UID,
+      captureRejectedByName: "Bob",
+      captureRejectedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Oni sends capture request to team_solo_a
+  const reqTs1 = new Date(Date.now() - 900);
+  await assertSucceeds(
+    aliceDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "PENDING",
+      captureRequestedByUid: HOST_UID,
+      captureRequestedByName: "Alice",
+      captureRequestedAt: reqTs1,
+      updatedAt: reqTs1,
+    })
+  );
+
+  // Cross-team Runner (Carol), Oni (Alice), and Outsider CANNOT reject team_solo_a
+  await assertFails(
+    carolDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "REJECTED",
+      captureRejectedByUid: RUNNER2_UID,
+      captureRejectedByName: "Carol",
+      captureRejectedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "REJECTED",
+      captureRejectedByUid: HOST_UID,
+      captureRejectedByName: "Alice",
+      captureRejectedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+  await assertFails(
+    outsiderDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "REJECTED",
+      captureRejectedByUid: OUTSIDER_UID,
+      captureRejectedByName: "Dave",
+      captureRejectedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Target Runner (Bob) cannot mark CAPTURED while rejecting
+  await assertFails(
+    bobDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      status: "CAPTURED",
+      captureRequestStatus: "REJECTED",
+      captureRejectedByUid: RUNNER1_UID,
+      captureRejectedByName: "Bob",
+      captureRejectedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Target Runner (Bob) validly rejects capture request -> status stays ACTIVE
+  const rejTs = new Date(Date.now() - 600);
+  await assertSucceeds(
+    bobDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "REJECTED",
+      captureRejectedByUid: RUNNER1_UID,
+      captureRejectedByName: "Bob",
+      captureRejectedAt: rejTs,
+      updatedAt: rejTs,
+    })
+  );
+
+  // Runner cannot confirm an already-REJECTED request
+  await assertFails(
+    bobDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      status: "CAPTURED",
+      captureRequestStatus: "CONFIRMED",
+      capturedConfirmedByUid: RUNNER1_UID,
+      capturedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Oni CAN re-send capture request after REJECTED (REJECTED -> PENDING)
+  const reqTs2 = new Date(Date.now() - 300);
+  await assertSucceeds(
+    aliceDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "PENDING",
+      captureRequestedByUid: HOST_UID,
+      captureRequestedByName: "Alice",
+      captureRequestedAt: reqTs2,
+      updatedAt: reqTs2,
+    })
+  );
+
+  // Target Runner (Bob) can then confirm capture after re-request -> team_solo_b still survives so game stays RUNNING
+  const confTs = new Date(Date.now() - 100);
+  const confBatch = bobDb.batch();
+  confBatch.update(bobDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a"), {
+    status: "CAPTURED",
+    captureRequestStatus: "CONFIRMED",
+    capturedConfirmedByUid: RUNNER1_UID,
+    capturedAt: confTs,
+    updatedAt: confTs,
+  });
+  confBatch.set(bobDb.collection("games").doc("game_reject").collection("captureEvents").doc("ev_cap_team_solo_a"), {
+    eventId: "ev_cap_team_solo_a",
+    gameId: "game_reject",
+    teamId: "team_solo_a",
+    capturedMemberUids: [RUNNER1_UID],
+    capturedAt: confTs,
+    capturedByUid: HOST_UID,
+    confirmedByUid: RUNNER1_UID,
+  });
+  await assertSucceeds(confBatch.commit());
+
+  // Already-CAPTURED team cannot receive a new capture request or rejection
+  await assertFails(
+    aliceDb.collection("games").doc("game_reject").collection("teams").doc("team_solo_a").update({
+      captureRequestStatus: "PENDING",
+      captureRequestedByUid: HOST_UID,
+      captureRequestedByName: "Alice",
+      captureRequestedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+});
+
+test("Stage 5 pre-game missionTemplates config, host initial draw, solo Runner draw without GM, atomic completion+reward, double-use prevention, and post-game lock", async () => {
+  const past = new Date(Date.now() - 120_000);
+  const futureDeadline = new Date(Date.now() + 2_700_000);
+  const sampleTemplates = [
+    {
+      templateId: "m_shinjuku",
+      title: "新宿駅西口に到達せよ",
+      description: "45分以内に新宿駅周辺へ到着せよ。",
+      type: "STATION_ARRIVAL",
+      targetStationName: "新宿",
+      targetMapX: 0.25,
+      targetMapY: 0.45,
+      rewardType: "REVEAL_ONI_LOCATION_ONCE",
+      isCustom: false,
+    },
+    {
+      templateId: "custom_cafe",
+      title: "渋谷ハチ公前チェック",
+      description: "渋谷駅ハチ公前に到達せよ。",
+      type: "CUSTOM_CONDITION",
+      targetStationName: "渋谷",
+      targetMapX: 0.28,
+      targetMapY: 0.72,
+      rewardType: "SKIP_NEXT_LOCATION_PUBLISH",
+      isCustom: true,
+    },
+  ];
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("games").doc("game_m5").set({
+      ...validGamePayload("game_m5", "777888", HOST_UID, [HOST_UID, RUNNER1_UID, RUNNER2_UID], -120_000, 3_600_000),
+      status: "LOBBY",
+      oniCount: 1,
+      runnerCount: 2,
+      missionTemplates: sampleTemplates,
+    });
+    await db.collection("games").doc("game_m5").collection("members").doc(HOST_UID)
+      .set(validMemberPayload(HOST_UID, "Alice", "ONI", true, "team_oni"));
+    await db.collection("games").doc("game_m5").collection("members").doc(RUNNER1_UID)
+      .set(validMemberPayload(RUNNER1_UID, "Bob", "RUNNER", false, "team_solo_a"));
+    await db.collection("games").doc("game_m5").collection("members").doc(RUNNER2_UID)
+      .set(validMemberPayload(RUNNER2_UID, "Carol", "RUNNER", false, "team_solo_b"));
+    await db.collection("games").doc("game_m5").collection("teams").doc("team_oni").set({
+      teamId: "team_oni",
+      gameId: "game_m5",
+      teamName: "鬼チーム",
+      role: "ONI",
+      memberUids: [HOST_UID],
+      status: "ACTIVE",
+      issuedMissionCount: 0,
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("games").doc("game_m5").collection("teams").doc("team_solo_a").set({
+      teamId: "team_solo_a",
+      gameId: "game_m5",
+      teamName: "ソロAチーム",
+      role: "RUNNER",
+      memberUids: [RUNNER1_UID],
+      status: "ACTIVE",
+      captureRequestStatus: "NONE",
+      issuedMissionCount: 0,
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("games").doc("game_m5").collection("teams").doc("team_solo_b").set({
+      teamId: "team_solo_b",
+      gameId: "game_m5",
+      teamName: "ソロBチーム",
+      role: "RUNNER",
+      memberUids: [RUNNER2_UID],
+      status: "ACTIVE",
+      captureRequestStatus: "NONE",
+      issuedMissionCount: 0,
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("joinCodes").doc("777888").set({
+      gameId: "game_m5",
+      hostUid: HOST_UID,
+      status: "LOBBY",
+      maxPlayers: 4,
+      memberCount: 3,
+      createdAt: past,
+      updatedAt: past,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(HOST_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(RUNNER1_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(RUNNER2_UID).firestore();
+  const outsiderDb = testEnv.authenticatedContext(OUTSIDER_UID).firestore();
+  const recentTs = () => new Date(Date.now() - 300);
+
+  // Non-host Runner cannot edit lobby missionTemplates
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").update({
+      missionTemplates: sampleTemplates.slice(0, 1),
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Host CAN update lobby missionTemplates & rules before game starts
+  await assertSucceeds(
+    aliceDb.collection("games").doc("game_m5").update({
+      gameName: "都内リアル鬼ごっこ改",
+      areaLabel: "東京都区部（JR・メトロ全域）",
+      startAt: new Date(Date.now() - 120_000),
+      endAt: new Date(Date.now() + 3_600_000),
+      maxPlayers: 4,
+      oniCount: 1,
+      runnerCount: 2,
+      roleAssignmentMode: "RANDOM",
+      teamFormationMode: "AUTO",
+      autoOniTeamCount: 1,
+      autoRunnerTeamCount: 2,
+      missionTemplates: sampleTemplates,
+      rules: validRulesMap(),
+      status: "LOBBY",
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Host starts game and atomically draws initial mission tm_team_solo_a_0 for team_solo_a & tm_team_solo_b_0 for team_solo_b
+  const startTs = new Date(Date.now() - 500);
+  const startBatch = aliceDb.batch();
+  startBatch.update(aliceDb.collection("games").doc("game_m5"), {
+    status: "RUNNING",
+    actualStartedAt: startTs,
+    oniCount: 1,
+    runnerCount: 2,
+    updatedAt: startTs,
+  });
+  startBatch.update(aliceDb.collection("joinCodes").doc("777888"), {
+    status: "RUNNING",
+    updatedAt: startTs,
+  });
+  startBatch.set(aliceDb.collection("games").doc("game_m5").collection("teamMissions").doc("tm_team_solo_a_0"), {
+    missionDocId: "tm_team_solo_a_0",
+    templateId: "m_shinjuku",
+    gameId: "game_m5",
+    teamId: "team_solo_a",
+    teamName: "ソロAチーム",
+    title: "新宿駅西口に到達せよ",
+    description: "45分以内に新宿駅周辺へ到着せよ。",
+    type: "STATION_ARRIVAL",
+    targetStationName: "新宿",
+    targetMapX: 0.25,
+    targetMapY: 0.45,
+    rewardType: "REVEAL_ONI_LOCATION_ONCE",
+    isCustom: false,
+    status: "ACTIVE",
+    issuedAt: startTs,
+    deadlineAt: futureDeadline,
+    updatedAt: startTs,
+  });
+  startBatch.update(aliceDb.collection("games").doc("game_m5").collection("teams").doc("team_solo_a"), {
+    issuedMissionCount: 1,
+    updatedAt: startTs,
+  });
+  await assertSucceeds(startBatch.commit());
+
+  // Solo Runner Bob (no GM needed) CAN draw next mission tm_team_solo_a_1 atomically
+  const drawTs = new Date(Date.now() - 450);
+  const drawBatch = bobDb.batch();
+  drawBatch.set(bobDb.collection("games").doc("game_m5").collection("teamMissions").doc("tm_team_solo_a_1"), {
+    missionDocId: "tm_team_solo_a_1",
+    templateId: "custom_cafe",
+    gameId: "game_m5",
+    teamId: "team_solo_a",
+    teamName: "ソロAチーム",
+    title: "渋谷ハチ公前チェック",
+    description: "渋谷駅ハチ公前に到達せよ。",
+    type: "CUSTOM_CONDITION",
+    targetStationName: "渋谷",
+    targetMapX: 0.28,
+    targetMapY: 0.72,
+    rewardType: "SKIP_NEXT_LOCATION_PUBLISH",
+    isCustom: true,
+    status: "ACTIVE",
+    issuedAt: drawTs,
+    deadlineAt: futureDeadline,
+    updatedAt: drawTs,
+  });
+  drawBatch.update(bobDb.collection("games").doc("game_m5").collection("teams").doc("team_solo_a"), {
+    issuedMissionCount: 2,
+    updatedAt: drawTs,
+  });
+  await assertSucceeds(drawBatch.commit());
+
+  // Cross-team Runner Carol CANNOT complete Bob's mission, and Bob CANNOT complete without creating linked reward
+  await assertFails(
+    carolDb.collection("games").doc("game_m5").collection("teamMissions").doc("tm_team_solo_a_0").update({
+      status: "COMPLETED",
+      completedByUid: RUNNER2_UID,
+      completedByName: "Carol",
+      completedAt: recentTs(),
+      rewardId: "rew_tm_team_solo_a_0",
+      updatedAt: recentTs(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").collection("teamMissions").doc("tm_team_solo_a_0").update({
+      status: "COMPLETED",
+      completedByUid: RUNNER1_UID,
+      completedByName: "Bob",
+      completedAt: recentTs(),
+      rewardId: "rew_tm_team_solo_a_0",
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Bob CANNOT create a fake unbacked reward
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").collection("rewards").doc("rew_fake").set({
+      rewardId: "rew_fake",
+      gameId: "game_m5",
+      teamId: "team_solo_a",
+      teamName: "ソロAチーム",
+      sourceMissionDocId: "tm_team_solo_a_0",
+      sourceMissionTitle: "新宿駅西口に到達せよ",
+      type: "REVEAL_ONI_LOCATION_ONCE",
+      title: "鬼位置を1回表示",
+      description: "3分間表示",
+      remainingUses: 1,
+      maxUses: 1,
+      status: "AVAILABLE",
+      grantedAt: recentTs(),
+      grantedByUid: RUNNER1_UID,
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Bob atomically completes tm_team_solo_a_0 AND receives rew_tm_team_solo_a_0
+  const compTs = new Date(Date.now() - 400);
+  const completeBatch = bobDb.batch();
+  completeBatch.update(bobDb.collection("games").doc("game_m5").collection("teamMissions").doc("tm_team_solo_a_0"), {
+    status: "COMPLETED",
+    completedByUid: RUNNER1_UID,
+    completedByName: "Bob",
+    completedAt: compTs,
+    rewardId: "rew_tm_team_solo_a_0",
+    updatedAt: compTs,
+  });
+  completeBatch.set(bobDb.collection("games").doc("game_m5").collection("rewards").doc("rew_tm_team_solo_a_0"), {
+    rewardId: "rew_tm_team_solo_a_0",
+    gameId: "game_m5",
+    teamId: "team_solo_a",
+    teamName: "ソロAチーム",
+    sourceMissionDocId: "tm_team_solo_a_0",
+    sourceMissionTitle: "新宿駅西口に到達せよ",
+    type: "REVEAL_ONI_LOCATION_ONCE",
+    title: "鬼の位置を1回だけ表示",
+    description: "すべての鬼チームの最新位置を3分間確認できる。",
+    remainingUses: 1,
+    maxUses: 1,
+    status: "AVAILABLE",
+    grantedAt: compTs,
+    grantedByUid: RUNNER1_UID,
+    updatedAt: compTs,
+  });
+  await assertSucceeds(completeBatch.commit());
+
+  // Duplicate completion report of already COMPLETED mission MUST FAIL
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").collection("teamMissions").doc("tm_team_solo_a_0").update({
+      status: "COMPLETED",
+      completedByUid: RUNNER1_UID,
+      completedByName: "Bob",
+      completedAt: recentTs(),
+      rewardId: "rew_tm_team_solo_a_0",
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Oni Alice writes live GPS to oniLocations; Runner Bob CANNOT read before REVEAL_ONI_LOCATION_ONCE is used
+  const oniGpsTs = new Date(Date.now() - 350);
+  await assertSucceeds(
+    aliceDb.collection("games").doc("game_m5").collection("oniLocations").doc(HOST_UID).set({
+      uid: HOST_UID,
+      gameId: "game_m5",
+      displayName: "Alice",
+      teamId: "team_oni",
+      role: "ONI",
+      latitude: 35.6909,
+      longitude: 139.7003,
+      accuracyMeters: 8.0,
+      recordedAtMillis: Date.now() - 350,
+      updatedAt: oniGpsTs,
+    })
+  );
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").collection("oniLocations").get()
+  );
+
+  // Bob CANNOT spoof oniRevealUntil without decrementing a valid REVEAL_ONI_LOCATION_ONCE reward
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").collection("teams").doc("team_solo_a").update({
+      oniRevealUntil: new Date(Date.now() + 180_000),
+      lastEffectRewardId: "rew_tm_team_solo_a_0",
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Cross-team Runner Carol and Oni Alice CANNOT use Bob's reward
+  await assertFails(
+    carolDb.collection("games").doc("game_m5").collection("rewards").doc("rew_tm_team_solo_a_0").update({
+      remainingUses: 0,
+      status: "ACTIVE_EFFECT",
+      lastUsedByUid: RUNNER2_UID,
+      lastUsedByName: "Carol",
+      lastUsedAt: recentTs(),
+      effectUntil: new Date(Date.now() + 180_000),
+      updatedAt: recentTs(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("games").doc("game_m5").collection("rewards").doc("rew_tm_team_solo_a_0").update({
+      remainingUses: 0,
+      status: "ACTIVE_EFFECT",
+      lastUsedByUid: HOST_UID,
+      lastUsedByName: "Alice",
+      lastUsedAt: recentTs(),
+      effectUntil: new Date(Date.now() + 180_000),
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Bob atomically uses REVEAL_ONI_LOCATION_ONCE -> remainingUses 1->0 AND team_solo_a.oniRevealUntil updated
+  const useTs = new Date(Date.now() - 250);
+  const revealUntilTs = new Date(Date.now() + 180_000);
+  const useBatch = bobDb.batch();
+  useBatch.update(bobDb.collection("games").doc("game_m5").collection("rewards").doc("rew_tm_team_solo_a_0"), {
+    remainingUses: 0,
+    status: "ACTIVE_EFFECT",
+    lastUsedByUid: RUNNER1_UID,
+    lastUsedByName: "Bob",
+    lastUsedAt: useTs,
+    effectUntil: revealUntilTs,
+    updatedAt: useTs,
+  });
+  useBatch.update(bobDb.collection("games").doc("game_m5").collection("teams").doc("team_solo_a"), {
+    oniRevealUntil: revealUntilTs,
+    lastEffectRewardId: "rew_tm_team_solo_a_0",
+    updatedAt: useTs,
+  });
+  await assertSucceeds(useBatch.commit());
+
+  // Double-use of exhausted reward MUST FAIL
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").collection("rewards").doc("rew_tm_team_solo_a_0").update({
+      remainingUses: 0,
+      status: "EXHAUSTED",
+      lastUsedByUid: RUNNER1_UID,
+      lastUsedByName: "Bob",
+      lastUsedAt: recentTs(),
+      updatedAt: recentTs(),
+    })
+  );
+
+  // Now Bob CAN read oniLocations while oniRevealUntil > request.time; Carol still CANNOT; Outsider CANNOT read teamMissions/rewards
+  await assertSucceeds(
+    bobDb.collection("games").doc("game_m5").collection("oniLocations").get()
+  );
+  await assertFails(
+    carolDb.collection("games").doc("game_m5").collection("oniLocations").get()
+  );
+  await assertSucceeds(
+    carolDb.collection("games").doc("game_m5").collection("teamMissions").get()
+  );
+  await assertFails(
+    outsiderDb.collection("games").doc("game_m5").collection("teamMissions").get()
+  );
+  await assertFails(
+    outsiderDb.collection("games").doc("game_m5").collection("rewards").get()
+  );
+
+  // Host ends game (CANCELLED) -> post-game mission draw, mission completion, and reward use MUST FAIL
+  const cancelTs = new Date(Date.now() - 100);
+  const cancelBatch = aliceDb.batch();
+  cancelBatch.update(aliceDb.collection("games").doc("game_m5"), {
+    status: "CANCELLED",
+    winnerSide: "ABORTED",
+    winningTeamIds: [],
+    winningTeamNames: [],
+    updatedAt: cancelTs,
+  });
+  cancelBatch.update(aliceDb.collection("joinCodes").doc("777888"), {
+    status: "CANCELLED",
+    updatedAt: cancelTs,
+  });
+  await assertSucceeds(cancelBatch.commit());
+
+  await assertFails(
+    bobDb.collection("games").doc("game_m5").collection("teamMissions").doc("tm_team_solo_a_1").update({
+      status: "COMPLETED",
+      completedByUid: RUNNER1_UID,
+      completedByName: "Bob",
+      completedAt: recentTs(),
+      rewardId: "rew_tm_team_solo_a_1",
+      updatedAt: recentTs(),
+    })
+  );
+});
+
+
+

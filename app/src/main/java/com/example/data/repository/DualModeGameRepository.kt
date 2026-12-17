@@ -7,6 +7,7 @@ import com.example.domain.model.CreateGameDraft
 import com.example.domain.model.GameRuleConfig
 import com.example.domain.model.GameSession
 import com.example.domain.model.GpsLogPoint
+import com.example.domain.model.MissionItem
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.RoleAssignmentMode
 import com.example.domain.model.SyncState
@@ -184,6 +185,7 @@ class DualModeGameRepository(
         autoRunnerTeamCount: Int,
         roleAssignmentMode: RoleAssignmentMode,
         rules: GameRuleConfig,
+        missionTemplates: List<MissionItem>?,
     ): Result<GameSession> = currentRepo().updateLobbySettings(
         gameId = gameId,
         title = title,
@@ -198,6 +200,7 @@ class DualModeGameRepository(
         autoRunnerTeamCount = autoRunnerTeamCount,
         roleAssignmentMode = roleAssignmentMode,
         rules = rules,
+        missionTemplates = missionTemplates,
     )
 
     override suspend fun dissolveLobby(gameId: String): Result<Unit> =
@@ -214,6 +217,13 @@ class DualModeGameRepository(
 
     override suspend fun confirmCaptureTeam(gameId: String, teamId: String?): Result<GameSession> =
         currentRepo().confirmCaptureTeam(gameId, teamId)
+
+    override suspend fun rejectCaptureTeam(gameId: String, teamId: String?): Result<GameSession> =
+        currentRepo().rejectCaptureTeam(gameId, teamId)
+
+    override suspend fun refreshActiveGameOnResume() {
+        currentRepo().refreshActiveGameOnResume()
+    }
 
     override suspend fun reportMissionComplete(gameId: String, missionId: String, proofPhotoUri: String?): Result<GameSession> =
         currentRepo().reportMissionComplete(gameId, missionId, proofPhotoUri)

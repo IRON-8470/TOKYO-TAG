@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -163,7 +164,7 @@ fun GameResultScreen(
                         onClick = { onOpenRoutePlayback(game.id) },
                         modifier = Modifier
                             .weight(1f)
-                            .height(50.dp)
+                            .heightIn(min = 50.dp)
                             .testTag("result_open_playback_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = TransitTeal, contentColor = Color.White),
                         shape = RoundedCornerShape(14.dp),
@@ -176,7 +177,7 @@ fun GameResultScreen(
                         onClick = onReturnHome,
                         modifier = Modifier
                             .weight(1f)
-                            .height(50.dp)
+                            .heightIn(min = 50.dp)
                             .testTag("result_return_home_button"),
                         shape = RoundedCornerShape(14.dp),
                     ) {
@@ -198,7 +199,11 @@ fun GameResultScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                    ) {
                         Text(p.name, style = MaterialTheme.typography.titleSmall)
                         Text(
                             text = if (p.isCaptured && p.capturedAtMillis != null) {
@@ -222,15 +227,71 @@ fun GameResultScreen(
                     Text("達成ミッション (${game.completedMissions.size}件)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
                 items(game.completedMissions, key = { it.id }) { m ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = m.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = m.completedAtMillis?.let(::formatClockTime) ?: "",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        Text(
+                            text = listOfNotNull(
+                                m.teamName,
+                                m.completedByPlayerName?.let { "達成: $it" },
+                                if (game.rules.missionRule.rewardsEnabled) "報酬: ${m.rewardType.titleJa}" else null,
+                            ).joinToString(" • "),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                }
+            }
+
+            if (game.earnedRewards.isNotEmpty()) {
+                item {
+                    Text("獲得・使用報酬 (${game.earnedRewards.size}件)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+                items(game.earnedRewards, key = { it.id }) { r ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(m.title, style = MaterialTheme.typography.bodyMedium)
-                        Text(m.completedAtMillis?.let(::formatClockTime) ?: "", style = MaterialTheme.typography.labelSmall)
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(r.title, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = listOfNotNull(
+                                    r.teamName,
+                                    "獲得: ${r.sourceMissionTitle}",
+                                    r.lastUsedByPlayerName?.let { "使用: $it" },
+                                ).joinToString(" • "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            text = if (r.remainingUses > 0) "未使用" else "使用済み",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
                 }
             }
         }

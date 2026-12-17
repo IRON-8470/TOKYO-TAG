@@ -44,7 +44,7 @@ enum class RemoteGameStatus(val domainStatus: GameStatus) {
 
 enum class WinnerSide(val labelJa: String) {
     RUNNER("逃走者チームの勝利"),
-    ONI("鬼チームの勝利"),
+    ONI("鬼の勝利"),
     ABORTED("引き分け"),
 }
 
@@ -101,7 +101,8 @@ data class CaptureRuleConfig(
 enum class CaptureRequestStatus {
     NONE,
     PENDING,
-    CONFIRMED;
+    CONFIRMED,
+    REJECTED;
 
     companion object {
         fun fromRaw(raw: String?): CaptureRequestStatus =
@@ -143,9 +144,17 @@ data class GameTeam(
     val captureRequestedByPlayerName: String? = null,
     val captureRequestedAtMillis: Long? = null,
     val captureConfirmedByPlayerId: String? = null,
+    val captureRejectedByPlayerId: String? = null,
+    val captureRejectedByPlayerName: String? = null,
+    val captureRejectedAtMillis: Long? = null,
+    val issuedMissionCount: Int = 0,
+    val oniRevealedUntilMillis: Long? = null,
 ) {
     val hasPendingCaptureRequest: Boolean
         get() = !isCaptured && captureRequestStatus == CaptureRequestStatus.PENDING
+
+    val isCaptureRequestRejected: Boolean
+        get() = !isCaptured && captureRequestStatus == CaptureRequestStatus.REJECTED
 }
 
 typealias RunnerTeam = GameTeam
@@ -205,6 +214,7 @@ data class GameSession(
     val nextPublishAtMillis: Long = 0L,
     val oniRevealedUntilMillis: Long? = null,
     val skipNextPublishForUser: Boolean = false,
+    val missionTemplates: List<MissionItem> = emptyList(),
 ) {
     val oniTeams: List<GameTeam>
         get() = teams.filter { it.role == PlayerRole.ONI }
@@ -248,6 +258,59 @@ data class GameSession(
                 team.role == PlayerRole.RUNNER &&
                 team.hasPendingCaptureRequest
         }
+
+    fun activeMissionsForTeam(teamId: String): List<MissionItem> =
+        activeMissions.filter { it.teamId == teamId || it.teamId == null }
+
+    fun completedMissionsForTeam(teamId: String): List<MissionItem> =
+        completedMissions.filter { it.teamId == teamId || it.teamId == null }
+
+    fun missionsForTeam(teamId: String): List<MissionItem> =
+        activeMissionsForTeam(teamId) + completedMissionsForTeam(teamId)
+
+    fun rewardsForTeam(teamId: String): List<RewardItem> =
+        earnedRewards.filter { it.teamId == teamId || it.teamId == null }
+
+    val activeMissionsForCurrentUserTeam: List<MissionItem>
+        get() = currentUserTeam?.let { activeMissionsForTeam(it.teamId) } ?: activeMissions
+
+    val completedMissionsForCurrentUserTeam: List<MissionItem>
+        get() = currentUserTeam?.let { completedMissionsForTeam(it.teamId) } ?: completedMissions
+
+    val rewardsForCurrentUserTeam: List<RewardItem>
+        get() = currentUserTeam?.let { rewardsForTeam(it.teamId) } ?: earnedRewards
+
+    fun activeEffectUntilMillisForTeam(
+        teamId: String,
+        rewardType: RewardType,
+        nowMillis: Long,
+    ): Long? = rewardsForTeam(teamId)
+        .filter { it.type == rewardType && it.isEffectCurrentlyActive(nowMillis) }
+        .maxOfOrNull { it.effectUntilMillis ?: 0L }
+        ?.takeIf { it > nowMillis }
+
+    fun isSkipPublishActiveForTeam(teamId: String, nowMillis: Long): Boolean =
+        activeEffectUntilMillisForTeam(teamId, RewardType.SKIP_NEXT_LOCATION_PUBLISH, nowMillis) != null
+
+    fun isPublishDelayedForTeam(teamId: String, nowMillis: Long): Boolean =
+        activeEffectUntilMillisForTeam(teamId, RewardType.DELAY_NEXT_PUBLISH_10M, nowMillis) != null
+
+    fun isGracePeriodActiveForTeam(teamId: String, nowMillis: Long): Boolean =
+        activeEffectUntilMillisForTeam(teamId, RewardType.GRACE_PERIOD_15M, nowMillis) != null
+
+    fun effectiveOniRevealedUntilMillis(teamId: String? = currentUserTeam?.teamId): Long? {
+        val teamReveal = teamId?.let { tid ->
+            val direct = teams.firstOrNull { it.teamId == tid }?.oniRevealedUntilMillis
+            val fromReward = rewardsForTeam(tid)
+                .filter { it.type == RewardType.REVEAL_ONI_LOCATION_ONCE && it.effectUntilMillis != null && !it.effectConsumed }
+                .maxOfOrNull { it.effectUntilMillis ?: 0L }
+            listOfNotNull(direct, fromReward).maxOrNull()
+        }
+        return listOfNotNull(oniRevealedUntilMillis, teamReveal).maxOrNull()
+    }
+
+    fun hasUsedTransitLimitOverrideForTeam(teamId: String): Boolean =
+        rewardsForTeam(teamId).any { it.type == RewardType.LIFT_TRANSIT_LIMIT_ONCE && it.remainingUses == 0 }
 }
 
 fun formatVictoryTeamLabel(rawName: String): String {
@@ -257,7 +320,7 @@ fun formatVictoryTeamLabel(rawName: String): String {
 }
 
 fun GameSession.victoryMessage(): String = when (winnerSide) {
-    WinnerSide.ONI -> "鬼チームの勝利"
+    WinnerSide.ONI -> "鬼の勝利"
     WinnerSide.RUNNER -> {
         val rawNames = if (winningTeamNames.isNotEmpty()) {
             winningTeamNames
@@ -277,6 +340,14 @@ fun GameSession.victoryMessage(): String = when (winnerSide) {
     WinnerSide.ABORTED, null -> "引き分け"
 }
 
+val DEFAULT_STANDARD_MISSION_IDS: List<String> = listOf(
+    "m_std_akihabara",
+    "m_std_roppongi",
+    "m_std_ueno",
+    "m_std_shinjuku",
+    "m_std_shinagawa",
+)
+
 data class CreateGameDraft(
     val title: String = "都内リアル鬼ごっこ",
     val areaLabel: String = "東京都区部（JR・メトロ全域）",
@@ -290,6 +361,7 @@ data class CreateGameDraft(
     val autoRunnerTeamCount: Int = 1,
     val roleAssignmentMode: RoleAssignmentMode = RoleAssignmentMode.MANUAL,
     val rules: GameRuleConfig = GameRuleConfig(),
+    val selectedStandardMissionIds: List<String> = DEFAULT_STANDARD_MISSION_IDS,
     val customMissions: List<MissionItem> = emptyList(),
 )
 

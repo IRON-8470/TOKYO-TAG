@@ -229,6 +229,7 @@ class LocationTrackingService : Service() {
                     !container.gameRepository.simulatedOffline.value
                 if (settings.playMode == AppPlayMode.ONLINE_FIREBASE && onlineNow) {
                     container.firestoreGameRepository.syncTeamLiveLocation(point)
+                    container.firestoreGameRepository.syncOniLiveLocation(point)
                 }
                 val session = latestDetailedSession?.takeIf { it.id == gameId && it.status == GameStatus.ACTIVE }
                 if (session != null && onlineNow) {

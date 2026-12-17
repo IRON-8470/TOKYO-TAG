@@ -173,7 +173,7 @@ service cloud.firestore {
                'autoOniTeamCount', 'autoRunnerTeamCount',
                'memberCount', 'memberUids',
                'winnerSide', 'winningTeamIds', 'winningTeamNames',
-               'rules'
+               'missionTemplates', 'rules'
              ]) &&
              data.gameName is string && data.gameName.size() >= 1 && data.gameName.size() <= 80 &&
              isValidJoinCode(data.joinCode) &&
@@ -199,6 +199,7 @@ service cloud.firestore {
              (!('winnerSide' in data) || data.winnerSide == null || data.winnerSide in ['ONI', 'RUNNER', 'ABORTED']) &&
              (!('winningTeamIds' in data) || (data.winningTeamIds is list && data.winningTeamIds.size() <= 50)) &&
              (!('winningTeamNames' in data) || (data.winningTeamNames is list && data.winningTeamNames.size() <= 50)) &&
+             (!('missionTemplates' in data) || (data.missionTemplates is list && data.missionTemplates.size() <= 30)) &&
              (!(data.status in ['LOBBY', 'READY', 'RUNNING']) || (!('winnerSide' in data) || data.winnerSide == null));
     }
 
@@ -268,6 +269,8 @@ service cloud.firestore {
                'teamId', 'gameId', 'teamName', 'role', 'memberUids', 'status',
                'captureRequestStatus', 'captureRequestedByUid', 'captureRequestedByName',
                'captureRequestedAt', 'capturedConfirmedByUid', 'capturedAt',
+               'captureRejectedByUid', 'captureRejectedByName', 'captureRejectedAt',
+               'issuedMissionCount', 'oniRevealUntil', 'lastEffectRewardId',
                'createdAt', 'updatedAt'
              ]) &&
              isValidId(data.teamId) && data.teamId == teamId &&
@@ -277,13 +280,99 @@ service cloud.firestore {
              data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 100 &&
              data.memberUids[0] is string &&
              data.status in ['ACTIVE', 'CAPTURED'] &&
-             (!('captureRequestStatus' in data) || data.captureRequestStatus in ['NONE', 'PENDING', 'CONFIRMED']) &&
+             (!('captureRequestStatus' in data) || data.captureRequestStatus in ['NONE', 'PENDING', 'CONFIRMED', 'REJECTED']) &&
              (!('captureRequestedByUid' in data) || data.captureRequestedByUid == null || isValidId(data.captureRequestedByUid)) &&
              (!('captureRequestedByName' in data) || data.captureRequestedByName == null || (data.captureRequestedByName is string && data.captureRequestedByName.size() >= 1 && data.captureRequestedByName.size() <= 40)) &&
              (!('captureRequestedAt' in data) || data.captureRequestedAt == null || (data.captureRequestedAt is timestamp && data.captureRequestedAt <= request.time)) &&
              (!('capturedConfirmedByUid' in data) || data.capturedConfirmedByUid == null || isValidId(data.capturedConfirmedByUid)) &&
              (!('capturedAt' in data) || data.capturedAt == null || (data.capturedAt is timestamp && data.capturedAt <= request.time)) &&
+             (!('captureRejectedByUid' in data) || data.captureRejectedByUid == null || isValidId(data.captureRejectedByUid)) &&
+             (!('captureRejectedByName' in data) || data.captureRejectedByName == null || (data.captureRejectedByName is string && data.captureRejectedByName.size() >= 1 && data.captureRejectedByName.size() <= 40)) &&
+             (!('captureRejectedAt' in data) || data.captureRejectedAt == null || (data.captureRejectedAt is timestamp && data.captureRejectedAt <= request.time)) &&
+             (!('issuedMissionCount' in data) || (data.issuedMissionCount is int && data.issuedMissionCount >= 0 && data.issuedMissionCount <= 500)) &&
+             (!('oniRevealUntil' in data) || data.oniRevealUntil == null || data.oniRevealUntil is timestamp) &&
+             (!('lastEffectRewardId' in data) || data.lastEffectRewardId == null || isValidId(data.lastEffectRewardId)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTeamMission(data, gameId, missionDocId) {
+      return data.keys().hasAll([
+               'missionDocId', 'templateId', 'gameId', 'teamId', 'teamName',
+               'title', 'description', 'type', 'targetStationName',
+               'targetMapX', 'targetMapY', 'rewardType', 'isCustom',
+               'status', 'issuedAt', 'deadlineAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'missionDocId', 'templateId', 'gameId', 'teamId', 'teamName',
+               'title', 'description', 'type', 'targetStationName',
+               'targetMapX', 'targetMapY', 'rewardType', 'customRewardLabel',
+               'isCustom', 'status', 'issuedAt', 'deadlineAt',
+               'completedByUid', 'completedByName', 'completedAt',
+               'proofPhotoUri', 'rewardId', 'updatedAt'
+             ]) &&
+             isValidId(data.missionDocId) && data.missionDocId == missionDocId &&
+             isValidId(data.templateId) &&
+             isValidId(data.gameId) && data.gameId == gameId &&
+             isValidId(data.teamId) &&
+             data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 60 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             data.description is string && data.description.size() <= 300 &&
+             data.type in ['STATION_ARRIVAL', 'FACILITY_NEARBY', 'AREA_VISIT', 'CUSTOM_CONDITION'] &&
+             data.targetStationName is string && data.targetStationName.size() >= 1 && data.targetStationName.size() <= 60 &&
+             data.targetMapX is number && data.targetMapX >= 0.0 && data.targetMapX <= 1.0 &&
+             data.targetMapY is number && data.targetMapY >= 0.0 && data.targetMapY <= 1.0 &&
+             data.rewardType in [
+               'SKIP_NEXT_LOCATION_PUBLISH', 'LIFT_TRANSIT_LIMIT_ONCE',
+               'REVEAL_ONI_LOCATION_ONCE', 'DELAY_NEXT_PUBLISH_10M', 'GRACE_PERIOD_15M'
+             ] &&
+             (!('customRewardLabel' in data) || data.customRewardLabel == null || (data.customRewardLabel is string && data.customRewardLabel.size() <= 80)) &&
+             data.isCustom is bool &&
+             data.status in ['ACTIVE', 'COMPLETED', 'EXPIRED'] &&
+             data.issuedAt is timestamp && data.issuedAt <= request.time &&
+             data.deadlineAt is timestamp &&
+             (!('completedByUid' in data) || data.completedByUid == null || isValidId(data.completedByUid)) &&
+             (!('completedByName' in data) || data.completedByName == null || (data.completedByName is string && data.completedByName.size() >= 1 && data.completedByName.size() <= 40)) &&
+             (!('completedAt' in data) || data.completedAt == null || (data.completedAt is timestamp && data.completedAt <= request.time)) &&
+             (!('proofPhotoUri' in data) || data.proofPhotoUri == null || (data.proofPhotoUri is string && data.proofPhotoUri.size() <= 500)) &&
+             (!('rewardId' in data) || data.rewardId == null || isValidId(data.rewardId)) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTeamReward(data, gameId, rewardId) {
+      return data.keys().hasAll([
+               'rewardId', 'gameId', 'teamId', 'teamName',
+               'sourceMissionDocId', 'sourceMissionTitle', 'type', 'title', 'description',
+               'remainingUses', 'maxUses', 'status', 'grantedAt', 'grantedByUid', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'rewardId', 'gameId', 'teamId', 'teamName',
+               'sourceMissionDocId', 'sourceMissionTitle', 'type', 'title', 'description',
+               'remainingUses', 'maxUses', 'status', 'grantedAt', 'grantedByUid',
+               'lastUsedByUid', 'lastUsedByName', 'lastUsedAt', 'effectUntil', 'effectConsumed', 'updatedAt'
+             ]) &&
+             isValidId(data.rewardId) && data.rewardId == rewardId &&
+             isValidId(data.gameId) && data.gameId == gameId &&
+             isValidId(data.teamId) &&
+             data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 60 &&
+             isValidId(data.sourceMissionDocId) &&
+             data.sourceMissionTitle is string && data.sourceMissionTitle.size() >= 1 && data.sourceMissionTitle.size() <= 80 &&
+             data.type in [
+               'SKIP_NEXT_LOCATION_PUBLISH', 'LIFT_TRANSIT_LIMIT_ONCE',
+               'REVEAL_ONI_LOCATION_ONCE', 'DELAY_NEXT_PUBLISH_10M', 'GRACE_PERIOD_15M'
+             ] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             data.description is string && data.description.size() <= 300 &&
+             data.maxUses is int && data.maxUses >= 1 && data.maxUses <= 5 &&
+             data.remainingUses is int && data.remainingUses >= 0 && data.remainingUses <= data.maxUses &&
+             data.status in ['AVAILABLE', 'ACTIVE_EFFECT', 'EXHAUSTED'] &&
+             data.grantedAt is timestamp && data.grantedAt <= request.time &&
+             isValidId(data.grantedByUid) &&
+             (!('lastUsedByUid' in data) || data.lastUsedByUid == null || isValidId(data.lastUsedByUid)) &&
+             (!('lastUsedByName' in data) || data.lastUsedByName == null || (data.lastUsedByName is string && data.lastUsedByName.size() >= 1 && data.lastUsedByName.size() <= 40)) &&
+             (!('lastUsedAt' in data) || data.lastUsedAt == null || (data.lastUsedAt is timestamp && data.lastUsedAt <= request.time)) &&
+             (!('effectUntil' in data) || data.effectUntil == null || data.effectUntil is timestamp) &&
+             (!('effectConsumed' in data) || data.effectConsumed is bool) &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
@@ -383,7 +472,7 @@ service cloud.firestore {
              isValidId(data.gameId) && data.gameId == gameId &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40 &&
              data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 64 &&
-             data.role == 'RUNNER' &&
+             data.role in ['RUNNER', 'ONI'] &&
              data.latitude is number && data.latitude >= -85.0 && data.latitude <= 85.0 &&
              data.longitude is number && data.longitude >= -180.0 && data.longitude <= 180.0 &&
              data.accuracyMeters is number && data.accuracyMeters >= 0.0 &&
@@ -508,12 +597,13 @@ service cloud.firestore {
                     'maxPlayers', 'oniCount', 'runnerCount',
                     'roleAssignmentMode', 'teamFormationMode',
                     'autoOniTeamCount', 'autoRunnerTeamCount',
-                    'rules', 'status', 'updatedAt'
+                    'missionTemplates', 'rules', 'status', 'updatedAt'
                   ]) &&
                   incoming().gameName is string && incoming().gameName.size() >= 1 &&
                   incoming().areaLabel is string && incoming().areaLabel.size() >= 1 &&
                   incoming().startAt is timestamp && incoming().endAt is timestamp && incoming().endAt > incoming().startAt &&
                   incoming().maxPlayers is int && incoming().maxPlayers >= existing().memberCount && incoming().maxPlayers <= 100 &&
+                  (!('missionTemplates' in incoming()) || (incoming().missionTemplates is list && incoming().missionTemplates.size() <= 30)) &&
                   incoming().rules is map &&
                   incoming().rules.publishMethod == 'SNAPSHOT_INTERVAL' &&
                   incoming().rules.publishIntervalMinutes is int &&
@@ -621,7 +711,7 @@ service cloud.firestore {
                          isValidId(gameId) &&
                          isValidId(teamId) &&
                          isValidTeam(incoming(), gameId, teamId) &&
-                         canUpdateTeamDoc(gameId);
+                         canUpdateTeamDoc(gameId, teamId);
 
         allow delete: if isSignedIn() &&
                          isValidId(gameId) &&
@@ -633,73 +723,228 @@ service cloud.firestore {
                          );
       }
 
-      function canUpdateTeamDoc(gameId) {
+      function canUpdateTeamDoc(gameId, teamId) {
         let uid = request.auth.uid;
-        let gamePath = /databases/$(database)/documents/games/$(gameId);
-        let game = get(gamePath).data;
-        let memberPath = /databases/$(database)/documents/games/$(gameId)/members/$(uid);
-        let inLobby = game.status in ['LOBBY', 'READY'];
-        let isRunning = game.status == 'RUNNING';
-        return exists(gamePath) &&
+        let game = gameDoc(gameId);
+        let changed = incoming().diff(existing()).affectedKeys();
+        return exists(/databases/$(database)/documents/games/$(gameId)) &&
                uid in game.memberUids && (
-                 (inLobby && (
+                 (game.status in ['LOBBY', 'READY'] && (
                    game.createdByUid == uid ||
                    (uid in existing().memberUids &&
                     !(uid in incoming().memberUids) &&
                     incoming().memberUids.size() == existing().memberUids.size() - 1 &&
-                    incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+                    changed.hasOnly(['memberUids', 'updatedAt']))
                  )) ||
-                 // Action A: Oni sends capture confirmation request (NONE -> PENDING) without marking CAPTURED
-                 (isRunning &&
+                 (game.status == 'RUNNING' &&
                   existing().role == 'RUNNER' &&
                   existing().status == 'ACTIVE' &&
-                  existing().get('captureRequestStatus', 'NONE') == 'NONE' &&
-                  incoming().status == 'ACTIVE' &&
+                  isMemberDocExists(gameId, uid) &&
+                  canUpdateRunningRunnerTeam(gameId, teamId, uid, game, memberDoc(gameId, uid), changed))
+               );
+      }
+
+      function canUpdateRunningRunnerTeam(gameId, teamId, uid, game, member, changed) {
+        return (
+                 // Action A: Oni sends capture confirmation request (NONE or REJECTED -> PENDING) without marking CAPTURED
+                 (member.role == 'ONI' &&
+                  existing().get('captureRequestStatus', 'NONE') in ['NONE', 'REJECTED'] &&
                   incoming().get('captureRequestStatus', 'NONE') == 'PENDING' &&
                   incoming().get('captureRequestedByUid', null) == uid &&
                   incoming().get('captureRequestedByName', null) is string &&
-                  incoming().captureRequestedByName.size() >= 1 &&
-                  incoming().captureRequestedByName.size() <= 40 &&
                   incoming().get('captureRequestedAt', null) is timestamp &&
-                  incoming().captureRequestedAt <= request.time &&
-                  incoming().teamId == existing().teamId &&
-                  incoming().gameId == existing().gameId &&
-                  incoming().teamName == existing().teamName &&
-                  incoming().role == existing().role &&
-                  incoming().memberUids == existing().memberUids &&
-                  incoming().createdAt == existing().createdAt &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
+                  changed.hasOnly([
                     'captureRequestStatus', 'captureRequestedByUid', 'captureRequestedByName',
                     'captureRequestedAt', 'updatedAt'
-                  ]) &&
-                  exists(memberPath) &&
-                  get(memberPath).data.role == 'ONI') ||
+                  ])) ||
                  // Action B: Target runner team member confirms capture (PENDING -> CONFIRMED, ACTIVE -> CAPTURED)
-                 (isRunning &&
-                  existing().role == 'RUNNER' &&
-                  existing().status == 'ACTIVE' &&
-                  existing().get('captureRequestStatus', 'NONE') == 'PENDING' &&
+                 (member.role == 'RUNNER' &&
                   uid in existing().memberUids &&
+                  existing().get('captureRequestStatus', 'NONE') == 'PENDING' &&
                   incoming().status == 'CAPTURED' &&
                   incoming().get('captureRequestStatus', 'NONE') == 'CONFIRMED' &&
                   incoming().get('capturedConfirmedByUid', null) == uid &&
                   incoming().get('capturedAt', null) is timestamp &&
-                  incoming().capturedAt <= request.time &&
-                  incoming().teamId == existing().teamId &&
-                  incoming().gameId == existing().gameId &&
-                  incoming().teamName == existing().teamName &&
-                  incoming().role == existing().role &&
-                  incoming().memberUids == existing().memberUids &&
-                  incoming().createdAt == existing().createdAt &&
-                  incoming().get('captureRequestedByUid', null) == existing().get('captureRequestedByUid', null) &&
-                  incoming().get('captureRequestedByName', null) == existing().get('captureRequestedByName', null) &&
-                  incoming().get('captureRequestedAt', null) == existing().get('captureRequestedAt', null) &&
-                  incoming().diff(existing()).affectedKeys().hasOnly([
+                  changed.hasOnly([
                     'status', 'captureRequestStatus', 'capturedConfirmedByUid', 'capturedAt', 'updatedAt'
-                  ]) &&
-                  exists(memberPath) &&
-                  get(memberPath).data.role == 'RUNNER')
+                  ])) ||
+                 // Action C: Target runner team member rejects capture (PENDING -> REJECTED, status remains ACTIVE)
+                 (member.role == 'RUNNER' &&
+                  uid in existing().memberUids &&
+                  existing().get('captureRequestStatus', 'NONE') == 'PENDING' &&
+                  incoming().status == 'ACTIVE' &&
+                  incoming().get('captureRequestStatus', 'NONE') == 'REJECTED' &&
+                  incoming().get('captureRejectedByUid', null) == uid &&
+                  incoming().get('captureRejectedByName', null) is string &&
+                  incoming().get('captureRejectedAt', null) is timestamp &&
+                  changed.hasOnly([
+                    'captureRequestStatus', 'captureRejectedByUid', 'captureRejectedByName',
+                    'captureRejectedAt', 'updatedAt'
+                  ])) ||
+                 // Action D: Active runner team member draws next team mission atomically without GM
+                 (member.role == 'RUNNER' &&
+                  uid in existing().memberUids &&
+                  game.rules.missionsEnabled == true &&
+                  incoming().status == 'ACTIVE' &&
+                  incoming().get('issuedMissionCount', 0) == existing().get('issuedMissionCount', 0) + 1 &&
+                  changed.hasOnly(['issuedMissionCount', 'updatedAt']) &&
+                  existsAfter(/databases/$(database)/documents/games/$(gameId)/teamMissions/$('tm_' + teamId + '_' + string(existing().get('issuedMissionCount', 0))))) ||
+                 // Action E: Active runner team member activates REVEAL_ONI_LOCATION_ONCE synced to a real team reward use
+                 (member.role == 'RUNNER' &&
+                  uid in existing().memberUids &&
+                  changed.hasOnly(['oniRevealUntil', 'lastEffectRewardId', 'updatedAt']) &&
+                  'oniRevealUntil' in incoming() &&
+                  incoming().oniRevealUntil is timestamp &&
+                  incoming().oniRevealUntil > request.time &&
+                  incoming().oniRevealUntil <= request.time + duration.value(4, 'm') &&
+                  'lastEffectRewardId' in incoming() &&
+                  isValidId(incoming().lastEffectRewardId) &&
+                  canConsumeRevealReward(gameId, teamId, incoming().lastEffectRewardId))
                );
+      }
+
+      function canConsumeRevealReward(gameId, teamId, rewardId) {
+        let rewBefore = get(/databases/$(database)/documents/games/$(gameId)/rewards/$(rewardId)).data;
+        let rewAfter = getAfter(/databases/$(database)/documents/games/$(gameId)/rewards/$(rewardId)).data;
+        return exists(/databases/$(database)/documents/games/$(gameId)/rewards/$(rewardId)) &&
+               rewBefore.teamId == teamId &&
+               rewBefore.type == 'REVEAL_ONI_LOCATION_ONCE' &&
+               rewBefore.remainingUses >= 1 &&
+               rewAfter.remainingUses == rewBefore.remainingUses - 1;
+      }
+
+      match /teamMissions/{missionDocId} {
+        allow get, list: if isSignedIn() && isValidId(gameId) && isGameMember(gameId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(missionDocId) &&
+                         isValidTeamMission(incoming(), gameId, missionDocId) &&
+                         exists(/databases/$(database)/documents/games/$(gameId)) &&
+                         canCreateTeamMission(gameId, missionDocId, gameDoc(gameId));
+
+        function canCreateTeamMission(gameId, missionDocId, game) {
+          let uid = request.auth.uid;
+          let targetTeam = teamDoc(gameId, incoming().teamId);
+          return uid in game.memberUids &&
+                 incoming().status == 'ACTIVE' &&
+                 game.rules.missionsEnabled == true &&
+                 isTeamDocExists(gameId, incoming().teamId) &&
+                 targetTeam.role == 'RUNNER' && (
+                   // 開始時にホストが各逃走者チームへ初期ミッションを配付
+                   (game.createdByUid == uid &&
+                    game.status in ['LOBBY', 'READY'] &&
+                    gameAfterDoc(gameId).status == 'RUNNING') ||
+                   // 進行中に自チームの逃走者がGMなしで次のミッションを受領
+                   (game.status == 'RUNNING' &&
+                    isMemberDocExists(gameId, uid) &&
+                    memberDoc(gameId, uid).role == 'RUNNER' &&
+                    targetTeam.status == 'ACTIVE' &&
+                    uid in targetTeam.memberUids)
+                 );
+        }
+
+        allow update: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(missionDocId) &&
+                         isValidTeamMission(incoming(), gameId, missionDocId) &&
+                         exists(/databases/$(database)/documents/games/$(gameId)) &&
+                         canCompleteTeamMission(gameId, missionDocId, gameDoc(gameId));
+
+        function canCompleteTeamMission(gameId, missionDocId, game) {
+          let uid = request.auth.uid;
+          let targetTeam = teamDoc(gameId, existing().teamId);
+          return uid in game.memberUids &&
+                 game.status == 'RUNNING' &&
+                 existing().status == 'ACTIVE' &&
+                 incoming().status == 'COMPLETED' &&
+                 incoming().missionDocId == existing().missionDocId &&
+                 incoming().templateId == existing().templateId &&
+                 incoming().gameId == existing().gameId &&
+                 incoming().teamId == existing().teamId &&
+                 incoming().teamName == existing().teamName &&
+                 incoming().title == existing().title &&
+                 incoming().description == existing().description &&
+                 incoming().type == existing().type &&
+                 incoming().targetStationName == existing().targetStationName &&
+                 incoming().targetMapX == existing().targetMapX &&
+                 incoming().targetMapY == existing().targetMapY &&
+                 incoming().rewardType == existing().rewardType &&
+                 incoming().get('customRewardLabel', null) == existing().get('customRewardLabel', null) &&
+                 incoming().isCustom == existing().isCustom &&
+                 incoming().issuedAt == existing().issuedAt &&
+                 incoming().deadlineAt == existing().deadlineAt &&
+                 isMemberDocExists(gameId, uid) &&
+                 memberDoc(gameId, uid).role == 'RUNNER' &&
+                 isTeamDocExists(gameId, existing().teamId) &&
+                 targetTeam.role == 'RUNNER' &&
+                 targetTeam.status == 'ACTIVE' &&
+                 uid in targetTeam.memberUids &&
+                 incoming().get('completedByUid', null) == uid &&
+                 incoming().get('completedAt', null) is timestamp &&
+                 (
+                   game.rules.rewardsEnabled == false ||
+                   (incoming().get('rewardId', null) == 'rew_' + missionDocId &&
+                    existsAfter(/databases/$(database)/documents/games/$(gameId)/rewards/$('rew_' + missionDocId)))
+                 );
+        }
+
+        allow delete: if false;
+      }
+
+      match /rewards/{rewardId} {
+        allow get, list: if isSignedIn() && isValidId(gameId) && isGameMember(gameId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(rewardId) &&
+                         isValidTeamReward(incoming(), gameId, rewardId) &&
+                         isGameMember(gameId) &&
+                         gameDoc(gameId).status == 'RUNNING' &&
+                         gameDoc(gameId).rules.rewardsEnabled == true &&
+                         rewardId == 'rew_' + incoming().sourceMissionDocId &&
+                         exists(/databases/$(database)/documents/games/$(gameId)/teamMissions/$(incoming().sourceMissionDocId)) &&
+                         get(/databases/$(database)/documents/games/$(gameId)/teamMissions/$(incoming().sourceMissionDocId)).data.status == 'ACTIVE' &&
+                         getAfter(/databases/$(database)/documents/games/$(gameId)/teamMissions/$(incoming().sourceMissionDocId)).data.status == 'COMPLETED' &&
+                         get(/databases/$(database)/documents/games/$(gameId)/teamMissions/$(incoming().sourceMissionDocId)).data.teamId == incoming().teamId &&
+                         isTeamDocExists(gameId, incoming().teamId) &&
+                         teamDoc(gameId, incoming().teamId).status == 'ACTIVE' &&
+                         request.auth.uid in teamDoc(gameId, incoming().teamId).memberUids &&
+                         incoming().grantedByUid == request.auth.uid &&
+                         incoming().remainingUses == incoming().maxUses &&
+                         incoming().status == 'AVAILABLE' &&
+                         incoming().get('lastUsedByUid', null) == null &&
+                         incoming().get('effectConsumed', false) == false;
+
+        allow update: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(rewardId) &&
+                         isValidTeamReward(incoming(), gameId, rewardId) &&
+                         isGameMember(gameId) &&
+                         gameDoc(gameId).status == 'RUNNING' &&
+                         incoming().rewardId == existing().rewardId &&
+                         incoming().gameId == existing().gameId &&
+                         incoming().teamId == existing().teamId &&
+                         incoming().teamName == existing().teamName &&
+                         incoming().sourceMissionDocId == existing().sourceMissionDocId &&
+                         incoming().sourceMissionTitle == existing().sourceMissionTitle &&
+                         incoming().type == existing().type &&
+                         incoming().title == existing().title &&
+                         incoming().description == existing().description &&
+                         incoming().maxUses == existing().maxUses &&
+                         incoming().grantedAt == existing().grantedAt &&
+                         incoming().grantedByUid == existing().grantedByUid &&
+                         isMemberDocExists(gameId, request.auth.uid) &&
+                         memberDoc(gameId, request.auth.uid).role == 'RUNNER' &&
+                         isTeamDocExists(gameId, existing().teamId) &&
+                         teamDoc(gameId, existing().teamId).status == 'ACTIVE' &&
+                         request.auth.uid in teamDoc(gameId, existing().teamId).memberUids &&
+                         existing().remainingUses >= 1 &&
+                         incoming().remainingUses == existing().remainingUses - 1 &&
+                         incoming().get('lastUsedByUid', null) == request.auth.uid &&
+                         incoming().get('lastUsedAt', null) is timestamp;
+
+        allow delete: if false;
       }
 
       match /captureEvents/{eventId} {
@@ -870,10 +1115,46 @@ service cloud.firestore {
                                  memberDoc(gameId, uid).role == 'RUNNER' &&
                                  ('teamId' in memberDoc(gameId, uid)) &&
                                  memberDoc(gameId, uid).teamId != null &&
+                                 incoming().role == 'RUNNER' &&
                                  isValidTeamLiveLocation(incoming(), gameId, uid) &&
                                  incoming().teamId == memberDoc(gameId, uid).teamId &&
                                  isTeamDocExists(gameId, incoming().teamId) &&
                                  teamDoc(gameId, incoming().teamId).status == 'ACTIVE';
+
+        allow delete: if false;
+      }
+
+      match /oniLocations/{uid} {
+        // 鬼メンバー、またはREVEAL_ONI_LOCATION_ONCE発動中（oniRevealUntil > request.time）の生存逃走者チームのみ閲覧可
+        allow get, list: if isSignedIn() &&
+                             isValidId(gameId) &&
+                             isGameMember(gameId) &&
+                             isMemberDocExists(gameId, request.auth.uid) && (
+                               memberDoc(gameId, request.auth.uid).role == 'ONI' ||
+                               (gameDoc(gameId).status == 'RUNNING' &&
+                                memberDoc(gameId, request.auth.uid).role == 'RUNNER' &&
+                                ('teamId' in memberDoc(gameId, request.auth.uid)) &&
+                                memberDoc(gameId, request.auth.uid).teamId != null &&
+                                isTeamDocExists(gameId, memberDoc(gameId, request.auth.uid).teamId) &&
+                                teamDoc(gameId, memberDoc(gameId, request.auth.uid).teamId).status == 'ACTIVE' &&
+                                ('oniRevealUntil' in teamDoc(gameId, memberDoc(gameId, request.auth.uid).teamId)) &&
+                                teamDoc(gameId, memberDoc(gameId, request.auth.uid).teamId).oniRevealUntil is timestamp &&
+                                teamDoc(gameId, memberDoc(gameId, request.auth.uid).teamId).oniRevealUntil > request.time)
+                             );
+
+        allow create, update: if isSignedIn() &&
+                                 isValidId(gameId) &&
+                                 isValidId(uid) &&
+                                 request.auth.uid == uid &&
+                                 isGameMember(gameId) &&
+                                 gameDoc(gameId).status == 'RUNNING' &&
+                                 isMemberDocExists(gameId, uid) &&
+                                 memberDoc(gameId, uid).role == 'ONI' &&
+                                 ('teamId' in memberDoc(gameId, uid)) &&
+                                 memberDoc(gameId, uid).teamId != null &&
+                                 isValidTeamLiveLocation(incoming(), gameId, uid) &&
+                                 incoming().role == 'ONI' &&
+                                 incoming().teamId == memberDoc(gameId, uid).teamId;
 
         allow delete: if false;
       }

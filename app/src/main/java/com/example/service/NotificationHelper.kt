@@ -26,9 +26,9 @@ class NotificationHelper(private val context: Context) {
         const val TRACKING_NOTIFICATION_ID = 1001
     }
 
-    private val deliveredEventIds = mutableSetOf<String>()
-    private val _dispatchedRecipientLog = mutableListOf<String>()
-    val dispatchedRecipientLog: List<String> get() = _dispatchedRecipientLog
+    private val deliveredEventIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val _dispatchedRecipientLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+    val dispatchedRecipientLog: List<String> get() = synchronized(_dispatchedRecipientLog) { _dispatchedRecipientLog.toList() }
 
     fun ensureChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -81,7 +81,7 @@ class NotificationHelper(private val context: Context) {
 
         val allowedByType = when (event.type) {
             GameEventType.GAME_STARTED, GameEventType.GAME_ENDED, GameEventType.GAME_ABORTED -> prefs.notifyGameStartEnd
-            GameEventType.PLAYER_CAPTURED -> prefs.notifyCapture
+            GameEventType.CAPTURE_REQUESTED, GameEventType.CAPTURE_REJECTED, GameEventType.PLAYER_CAPTURED -> prefs.notifyCapture
             GameEventType.MISSION_ISSUED -> prefs.notifyMissionIssued
             GameEventType.MISSION_COMPLETED -> prefs.notifyMissionCompleted
             GameEventType.REWARD_GRANTED, GameEventType.REWARD_USED -> prefs.notifyRewardGranted

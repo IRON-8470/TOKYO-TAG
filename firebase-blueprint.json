@@ -112,6 +112,10 @@
           "type": "array",
           "description": "Surviving runner team names when winnerSide is RUNNER."
         },
+        "missionTemplates": {
+          "type": "array",
+          "description": "Pre-game selected standard and custom mission templates configured before start (max 30)."
+        },
         "rules": {
           "type": "object",
           "description": "Pre-game flexible rules object separating capture conditions from team formation; locked once status leaves LOBBY/READY."
@@ -191,16 +195,96 @@
         "role": { "type": "string", "enum": ["ONI", "RUNNER"] },
         "memberUids": { "type": "array" },
         "status": { "type": "string", "enum": ["ACTIVE", "CAPTURED"] },
-        "captureRequestStatus": { "type": "string", "enum": ["NONE", "PENDING", "CONFIRMED"] },
+        "captureRequestStatus": { "type": "string", "enum": ["NONE", "PENDING", "CONFIRMED", "REJECTED"] },
         "captureRequestedByUid": { "type": "string" },
         "captureRequestedByName": { "type": "string" },
         "captureRequestedAt": { "type": "string", "format": "date-time" },
         "capturedConfirmedByUid": { "type": "string" },
         "capturedAt": { "type": "string", "format": "date-time" },
+        "captureRejectedByUid": { "type": "string" },
+        "captureRejectedByName": { "type": "string" },
+        "captureRejectedAt": { "type": "string", "format": "date-time" },
+        "issuedMissionCount": { "type": "integer" },
+        "oniRevealUntil": { "type": "string", "format": "date-time" },
+        "lastEffectRewardId": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["teamId", "gameId", "teamName", "role", "memberUids", "status", "createdAt", "updatedAt"]
+    },
+    "TeamMission": {
+      "title": "TeamMission",
+      "description": "Team-scoped mission instance under /games/{gameId}/teamMissions/{missionDocId}, completed directly by active team members without a GM.",
+      "type": "object",
+      "properties": {
+        "missionDocId": { "type": "string" },
+        "templateId": { "type": "string" },
+        "gameId": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "type": { "type": "string", "enum": ["STATION_ARRIVAL", "FACILITY_NEARBY", "AREA_VISIT", "CUSTOM_CONDITION"] },
+        "targetStationName": { "type": "string" },
+        "targetMapX": { "type": "number" },
+        "targetMapY": { "type": "number" },
+        "rewardType": {
+          "type": "string",
+          "enum": ["SKIP_NEXT_LOCATION_PUBLISH", "LIFT_TRANSIT_LIMIT_ONCE", "REVEAL_ONI_LOCATION_ONCE", "DELAY_NEXT_PUBLISH_10M", "GRACE_PERIOD_15M"]
+        },
+        "customRewardLabel": { "type": "string" },
+        "isCustom": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["ACTIVE", "COMPLETED", "EXPIRED"] },
+        "issuedAt": { "type": "string", "format": "date-time" },
+        "deadlineAt": { "type": "string", "format": "date-time" },
+        "completedByUid": { "type": "string" },
+        "completedByName": { "type": "string" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "proofPhotoUri": { "type": "string" },
+        "rewardId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "missionDocId", "templateId", "gameId", "teamId", "teamName",
+        "title", "description", "type", "targetStationName",
+        "targetMapX", "targetMapY", "rewardType", "isCustom",
+        "status", "issuedAt", "deadlineAt", "updatedAt"
+      ]
+    },
+    "TeamReward": {
+      "title": "TeamReward",
+      "description": "Team-scoped reward earned from completing a TeamMission; atomic usage prevents double-grant and double-use.",
+      "type": "object",
+      "properties": {
+        "rewardId": { "type": "string" },
+        "gameId": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "sourceMissionDocId": { "type": "string" },
+        "sourceMissionTitle": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": ["SKIP_NEXT_LOCATION_PUBLISH", "LIFT_TRANSIT_LIMIT_ONCE", "REVEAL_ONI_LOCATION_ONCE", "DELAY_NEXT_PUBLISH_10M", "GRACE_PERIOD_15M"]
+        },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "remainingUses": { "type": "integer" },
+        "maxUses": { "type": "integer" },
+        "status": { "type": "string", "enum": ["AVAILABLE", "ACTIVE_EFFECT", "EXHAUSTED"] },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "grantedByUid": { "type": "string" },
+        "lastUsedByUid": { "type": "string" },
+        "lastUsedByName": { "type": "string" },
+        "lastUsedAt": { "type": "string", "format": "date-time" },
+        "effectUntil": { "type": "string", "format": "date-time" },
+        "effectConsumed": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "rewardId", "gameId", "teamId", "teamName",
+        "sourceMissionDocId", "sourceMissionTitle", "type", "title", "description",
+        "remainingUses", "maxUses", "status", "grantedAt", "grantedByUid", "updatedAt"
+      ]
     },
     "CaptureEvent": {
       "title": "CaptureEvent",
@@ -301,6 +385,27 @@
         "uid", "gameId", "displayName", "teamId", "role",
         "latitude", "longitude", "accuracyMeters", "recordedAtMillis", "updatedAt"
       ]
+    },
+    "OniLiveLocation": {
+      "title": "OniLiveLocation",
+      "description": "Live Oni coordinate readable by Oni members and by active Runner teams only while oniRevealUntil > request.time.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "gameId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "teamId": { "type": "string" },
+        "role": { "type": "string", "enum": ["ONI"] },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "recordedAtMillis": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "gameId", "displayName", "teamId", "role",
+        "latitude", "longitude", "accuracyMeters", "recordedAtMillis", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -324,6 +429,14 @@
       "schema": { "$ref": "#/entities/GameTeam" },
       "description": "Flexible custom Oni and Runner teams (solo or arbitrary group sizes) within a game."
     },
+    "/games/{gameId}/teamMissions/{missionDocId}": {
+      "schema": { "$ref": "#/entities/TeamMission" },
+      "description": "Team-scoped mission state synced across all game members."
+    },
+    "/games/{gameId}/rewards/{rewardId}": {
+      "schema": { "$ref": "#/entities/TeamReward" },
+      "description": "Team-scoped earned rewards and usage state synced across all game members."
+    },
     "/games/{gameId}/captureEvents/{eventId}": {
       "schema": { "$ref": "#/entities/CaptureEvent" },
       "description": "Team-unit capture event history recorded upon Runner team confirmation during RUNNING games."
@@ -339,6 +452,10 @@
     "/games/{gameId}/teamLiveLocations/{uid}": {
       "schema": { "$ref": "#/entities/TeamLiveLocation" },
       "description": "Live Runner coordinates readable strictly by Runners belonging to the same teamId."
+    },
+    "/games/{gameId}/oniLocations/{uid}": {
+      "schema": { "$ref": "#/entities/OniLiveLocation" },
+      "description": "Live Oni coordinates readable by Oni members and active Runner teams while REVEAL_ONI_LOCATION_ONCE is active."
     }
   }
 }

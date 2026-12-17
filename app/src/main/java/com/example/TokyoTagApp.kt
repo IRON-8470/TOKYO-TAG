@@ -53,6 +53,8 @@ class AppContainer(application: Application) {
         authGateway = authGateway,
         preferencesDataStore = preferencesDataStore,
         locationRepository = locationRepository,
+        notificationHelper = notificationHelper,
+        notificationPrefsProvider = { latestNotificationPrefs },
     )
 
     val dualModeRepository = DualModeGameRepository(

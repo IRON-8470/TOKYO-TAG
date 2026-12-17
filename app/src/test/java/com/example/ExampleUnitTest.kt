@@ -3,8 +3,12 @@ package com.example
 import com.example.data.firebase.GameDto
 import com.example.data.firebase.GameTeamDto
 import com.example.data.firebase.GpsLogDto
+import com.example.data.firebase.MissionTemplateDto
 import com.example.data.firebase.PublishedLocationDto
+import com.example.data.firebase.TeamMissionDto
+import com.example.data.firebase.TeamRewardDto
 import com.example.data.firebase.toFirestoreMap
+import com.example.data.firebase.toFirestoreTemplateMap
 import com.example.data.local.GpsLogEntity
 import com.example.data.local.TokyoTransitCatalog
 import com.example.domain.model.AppPlayMode
@@ -29,14 +33,20 @@ import com.example.domain.model.LocationPublishMethod
 import com.example.domain.model.LocationRuleConfig
 import com.example.domain.model.MAX_PLAYERS
 import com.example.domain.model.MIN_PLAYERS
+import com.example.domain.model.MissionItem
 import com.example.domain.model.MissionRuleConfig
 import com.example.domain.model.MissionSelectionMethod
+import com.example.domain.model.MissionStatus
+import com.example.domain.model.MissionType
 import com.example.domain.model.PlayerParticipant
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.PublishedLocationSnapshot
 import com.example.domain.model.RUNNER_TEAM_PRESETS
 import com.example.domain.model.RemoteGameStatus
 import com.example.domain.model.RewardDrawMode
+import com.example.domain.model.RewardItem
+import com.example.domain.model.RewardStatus
+import com.example.domain.model.RewardType
 import com.example.domain.model.RoleAssignmentMode
 import com.example.domain.model.TeamFormationMode
 import com.example.domain.model.TransitRuleConfig
@@ -1304,9 +1314,355 @@ class ExampleUnitTest {
                 baseTeamB.copy(isCaptured = true),
             ),
         )
-        assertEquals("鬼チームの勝利", oniWin.victoryMessage())
+        assertEquals("鬼の勝利", oniWin.victoryMessage())
 
         val draw = sessionBothActive.copy(winnerSide = WinnerSide.ABORTED)
         assertEquals("引き分け", draw.victoryMessage())
+
+        // REJECTED状態でも未確保（生存）扱いになり、他の生存チームとともに勝者へ含まれる
+        val rejectedAndPendingSurvivors = sessionBothActive.copy(
+            teams = listOf(
+                baseTeamA.copy(
+                    captureRequestStatus = CaptureRequestStatus.REJECTED,
+                    captureRejectedByPlayerId = "r1",
+                    captureRejectedByPlayerName = "逃1",
+                    captureRejectedAtMillis = 1_500L,
+                ),
+                baseTeamB.copy(captureRequestStatus = CaptureRequestStatus.PENDING),
+            ),
+        )
+        assertEquals(2, rejectedAndPendingSurvivors.activeRunnerTeams.size)
+        assertTrue(rejectedAndPendingSurvivors.teams.first().isCaptureRequestRejected)
+        assertEquals(null, rejectedAndPendingSurvivors.pendingCaptureRequestForCurrentUserTeam)
+        assertEquals("逃走者チームA・逃走者チームBの勝利", rejectedAndPendingSurvivors.victoryMessage())
+    }
+
+    @Test
+    fun `GameTeamDto maps REJECTED captureRequestStatus and rejection metadata accurately`() {
+        val rejectedAt = com.google.firebase.Timestamp(java.util.Date(1_700_000_500_000L))
+        val requestedAt = com.google.firebase.Timestamp(java.util.Date(1_700_000_400_000L))
+        val dto = GameTeamDto(
+            id = "team_solo",
+            teamId = "team_solo",
+            gameId = "g_stage4",
+            teamName = "ソロ逃走",
+            role = PlayerRole.RUNNER.name,
+            memberUids = listOf("u_solo"),
+            status = "ACTIVE",
+            captureRequestStatus = "REJECTED",
+            captureRequestedByUid = "u_oni",
+            captureRequestedByName = "鬼A",
+            captureRequestedAt = requestedAt,
+            captureRejectedByUid = "u_solo",
+            captureRejectedByName = "ソロ太郎",
+            captureRejectedAt = rejectedAt,
+        )
+
+        val domain = dto.toDomainTeam()
+        assertFalse(domain.isCaptured)
+        assertEquals(CaptureRequestStatus.REJECTED, domain.captureRequestStatus)
+        assertTrue(domain.isCaptureRequestRejected)
+        assertFalse(domain.hasPendingCaptureRequest)
+        assertEquals("u_solo", domain.captureRejectedByPlayerId)
+        assertEquals("ソロ太郎", domain.captureRejectedByPlayerName)
+        assertEquals(1_700_000_500_000L, domain.captureRejectedAtMillis)
+    }
+
+    @Test
+    fun `stage5 DTOs round-trip mission templates, team missions, rewards, and oni reveal timestamps`() {
+        val customTemplate = MissionItem(
+            id = "m_custom_abc123",
+            title = "浅草雷門チェック",
+            description = "雷門前で合流して報告せよ",
+            type = MissionType.CUSTOM_CONDITION,
+            targetStationName = "浅草",
+            targetMapX = 0.88f,
+            targetMapY = 0.22f,
+            rewardType = RewardType.REVEAL_ONI_LOCATION_ONCE,
+            isCustom = true,
+        )
+        val templateMap = customTemplate.toFirestoreTemplateMap()
+        assertEquals("m_custom_abc123", templateMap["templateId"])
+        assertEquals(MissionType.CUSTOM_CONDITION.name, templateMap["type"])
+        assertEquals(RewardType.REVEAL_ONI_LOCATION_ONCE.name, templateMap["rewardType"])
+        assertEquals(true, templateMap["isCustom"])
+
+        val restoredTemplate = MissionTemplateDto(
+            templateId = templateMap["templateId"] as String,
+            title = templateMap["title"] as String,
+            description = templateMap["description"] as String,
+            type = templateMap["type"] as String,
+            targetStationName = templateMap["targetStationName"] as String,
+            targetMapX = templateMap["targetMapX"] as Double,
+            targetMapY = templateMap["targetMapY"] as Double,
+            rewardType = templateMap["rewardType"] as String,
+            isCustom = templateMap["isCustom"] as Boolean,
+        ).toDomainTemplate()
+        assertEquals(customTemplate.id, restoredTemplate.id)
+        assertEquals(MissionType.CUSTOM_CONDITION, restoredTemplate.type)
+        assertEquals(RewardType.REVEAL_ONI_LOCATION_ONCE, restoredTemplate.rewardType)
+        assertTrue(restoredTemplate.isCustom)
+
+        val now = 1_750_000_000_000L
+        val teamMissionDto = TeamMissionDto(
+            id = "tm_team_a_0",
+            missionDocId = "tm_team_a_0",
+            templateId = "m_custom_abc123",
+            teamId = "team_a",
+            teamName = "逃走者チームA",
+            title = "浅草雷門チェック",
+            description = "雷門前で合流して報告せよ",
+            type = MissionType.CUSTOM_CONDITION.name,
+            targetStationName = "浅草",
+            targetMapX = 0.88,
+            targetMapY = 0.22,
+            issuedAt = Timestamp(Date(now - 60_000L)),
+            deadlineAt = Timestamp(Date(now + 2_640_000L)),
+            status = "COMPLETED",
+            rewardType = RewardType.REVEAL_ONI_LOCATION_ONCE.name,
+            isCustom = true,
+            completedByUid = "u_solo",
+            completedByName = "ソロ太郎",
+            completedAt = Timestamp(Date(now)),
+            rewardId = "rew_tm_team_a_0",
+        )
+        val domainMission = teamMissionDto.toDomainMission()
+        assertTrue(domainMission.isCompleted)
+        assertEquals("team_a", domainMission.teamId)
+        assertEquals("ソロ太郎", domainMission.completedByPlayerName)
+        assertEquals("rew_tm_team_a_0", domainMission.rewardId)
+
+        val rewardDto = TeamRewardDto(
+            id = "rew_tm_team_a_0",
+            rewardId = "rew_tm_team_a_0",
+            teamId = "team_a",
+            teamName = "逃走者チームA",
+            sourceMissionDocId = "tm_team_a_0",
+            sourceMissionTitle = "浅草雷門チェック",
+            type = RewardType.REVEAL_ONI_LOCATION_ONCE.name,
+            title = RewardType.REVEAL_ONI_LOCATION_ONCE.titleJa,
+            description = RewardType.REVEAL_ONI_LOCATION_ONCE.descriptionJa,
+            maxUses = 1,
+            remainingUses = 0,
+            status = RewardStatus.ACTIVE_EFFECT.name,
+            grantedAt = Timestamp(Date(now)),
+            effectUntil = Timestamp(Date(now + 180_000L)),
+            effectConsumed = false,
+            lastUsedByUid = "u_solo",
+            lastUsedByName = "ソロ太郎",
+            lastUsedAt = Timestamp(Date(now + 1_000L)),
+        )
+        val domainReward = rewardDto.toDomainReward()
+        assertEquals(RewardStatus.ACTIVE_EFFECT, domainReward.effectiveStatus(now + 10_000L))
+        assertEquals(RewardStatus.EXHAUSTED, domainReward.effectiveStatus(now + 185_000L))
+        assertTrue(domainReward.isEffectCurrentlyActive(now + 60_000L))
+        assertFalse(domainReward.isEffectCurrentlyActive(now + 200_000L))
+    }
+
+    @Test
+    fun `stage5 GameSession isolates team missions, team rewards, and active effects across teams`() {
+        val now = 1_750_000_000_000L
+        val teamA = GameTeam("team_a", "g5", "ソロチームA", PlayerRole.RUNNER, listOf("r1"), issuedMissionCount = 2, oniRevealedUntilMillis = now + 180_000L)
+        val teamB = GameTeam("team_b", "g5", "チームB", PlayerRole.RUNNER, listOf("r2", "r3"), issuedMissionCount = 1)
+        val mA = MissionItem("tm_team_a_0", "ミッションA", "説明A", MissionType.STATION_ARRIVAL, "秋葉原", teamId = "team_a", teamName = "ソロチームA", status = MissionStatus.ACTIVE)
+        val mB = MissionItem("tm_team_b_0", "ミッションB", "説明B", MissionType.AREA_VISIT, "新宿", teamId = "team_b", teamName = "チームB", status = MissionStatus.COMPLETED, completedByPlayerId = "r2", completedByPlayerName = "逃2", completedAtMillis = now - 5_000L)
+
+        val rGraceA = RewardItem(
+            id = "rew_a",
+            type = RewardType.GRACE_PERIOD_15M,
+            remainingUses = 0,
+            maxUses = 1,
+            grantedAtMillis = now - 30_000L,
+            sourceMissionTitle = "ミッションA",
+            teamId = "team_a",
+            teamName = "ソロチームA",
+            status = RewardStatus.ACTIVE_EFFECT,
+            effectUntilMillis = now + 15 * 60_000L,
+        )
+        val rLiftB = RewardItem(
+            id = "rew_b",
+            type = RewardType.LIFT_TRANSIT_LIMIT_ONCE,
+            remainingUses = 0,
+            maxUses = 1,
+            grantedAtMillis = now - 20_000L,
+            sourceMissionTitle = "ミッションB",
+            teamId = "team_b",
+            teamName = "チームB",
+            status = RewardStatus.EXHAUSTED,
+            effectConsumed = true,
+        )
+
+        val session = GameSession(
+            id = "g5",
+            inviteCode = "555555",
+            title = "第5段階チーム分離テスト",
+            areaLabel = "都内",
+            startTimeMillis = now - 60_000L,
+            endTimeMillis = now + 3_600_000L,
+            maxPlayers = 4,
+            oniCount = 1,
+            runnerCount = 3,
+            roleAssignmentMode = RoleAssignmentMode.MANUAL,
+            status = GameStatus.ACTIVE,
+            rules = GameRuleConfig(),
+            participants = listOf(
+                PlayerParticipant("o1", "鬼", PlayerRole.ONI, DEFAULT_ONI_TEAM_ID),
+                PlayerParticipant("r1", "ソロ逃1", PlayerRole.RUNNER, "team_a"),
+                PlayerParticipant("r2", "逃2", PlayerRole.RUNNER, "team_b"),
+                PlayerParticipant("r3", "逃3", PlayerRole.RUNNER, "team_b"),
+            ),
+            teams = listOf(
+                GameTeam(DEFAULT_ONI_TEAM_ID, "g5", DEFAULT_ONI_TEAM_NAME, PlayerRole.ONI, listOf("o1")),
+                teamA,
+                teamB,
+            ),
+            activeMissions = listOf(mA),
+            completedMissions = listOf(mB),
+            availableMissionPool = TokyoTransitCatalog.defaultMissionPool(),
+            earnedRewards = listOf(rGraceA, rLiftB),
+            events = emptyList(),
+            publishedSnapshots = emptyList(),
+            currentUserId = "r1",
+        )
+
+        assertEquals(listOf(mA), session.activeMissionsForCurrentUserTeam)
+        assertTrue(session.completedMissionsForCurrentUserTeam.isEmpty())
+        assertEquals(listOf(rGraceA), session.rewardsForCurrentUserTeam)
+
+        assertTrue(session.isGracePeriodActiveForTeam("team_a", now + 10_000L))
+        assertFalse(session.isGracePeriodActiveForTeam("team_b", now + 10_000L))
+        assertFalse(session.isGracePeriodActiveForTeam("team_a", now + 16 * 60_000L))
+
+        assertTrue((session.effectiveOniRevealedUntilMillis("team_a") ?: 0L) > now)
+        assertNull(session.effectiveOniRevealedUntilMillis("team_b"))
+
+        assertFalse(session.hasUsedTransitLimitOverrideForTeam("team_a"))
+        assertTrue(session.hasUsedTransitLimitOverrideForTeam("team_b"))
+    }
+
+    @Test
+    fun `stage5 LocationPublishPolicy applies SKIP_NEXT_LOCATION_PUBLISH and DELAY_NEXT_PUBLISH_10M per team`() {
+        val start = 1_750_000_000_000L
+        val intervalMs = 15 * 60_000L
+        val firstDue = start + intervalMs + 2_000L
+
+        val skipRewardTeamA = RewardItem(
+            id = "rew_skip_a",
+            type = RewardType.SKIP_NEXT_LOCATION_PUBLISH,
+            remainingUses = 0,
+            maxUses = 1,
+            grantedAtMillis = start + 60_000L,
+            sourceMissionTitle = "秋葉原",
+            teamId = "team_a",
+            teamName = "チームA",
+            status = RewardStatus.ACTIVE_EFFECT,
+            effectUntilMillis = start + 2 * intervalMs,
+        )
+        val delayRewardTeamB = RewardItem(
+            id = "rew_delay_b",
+            type = RewardType.DELAY_NEXT_PUBLISH_10M,
+            remainingUses = 0,
+            maxUses = 1,
+            grantedAtMillis = start + 60_000L,
+            sourceMissionTitle = "新宿",
+            teamId = "team_b",
+            teamName = "チームB",
+            status = RewardStatus.ACTIVE_EFFECT,
+            effectUntilMillis = start + intervalMs + 10 * 60_000L,
+        )
+
+        val session = GameSession(
+            id = "g5_pub",
+            inviteCode = "654321",
+            title = "公開制御テスト",
+            areaLabel = "都内",
+            status = GameStatus.ACTIVE,
+            startTimeMillis = start,
+            endTimeMillis = start + 4 * intervalMs,
+            actualStartTimeMillis = start,
+            maxPlayers = 3,
+            oniCount = 1,
+            runnerCount = 2,
+            roleAssignmentMode = RoleAssignmentMode.MANUAL,
+            rules = GameRuleConfig(locationRule = LocationRuleConfig(publishIntervalMinutes = 15)),
+            teams = listOf(
+                GameTeam(DEFAULT_ONI_TEAM_ID, "g5_pub", DEFAULT_ONI_TEAM_NAME, PlayerRole.ONI, listOf("o1")),
+                GameTeam("team_a", "g5_pub", "チームA", PlayerRole.RUNNER, listOf("rA")),
+                GameTeam("team_b", "g5_pub", "チームB", PlayerRole.RUNNER, listOf("rB")),
+            ),
+            participants = listOf(
+                PlayerParticipant("o1", "鬼", PlayerRole.ONI, DEFAULT_ONI_TEAM_ID),
+                PlayerParticipant("rA", "逃A", PlayerRole.RUNNER, "team_a", gpsConsentGranted = true),
+                PlayerParticipant("rB", "逃B", PlayerRole.RUNNER, "team_b", gpsConsentGranted = true),
+            ),
+            activeMissions = emptyList(),
+            completedMissions = emptyList(),
+            availableMissionPool = emptyList(),
+            earnedRewards = listOf(skipRewardTeamA, delayRewardTeamB),
+            events = emptyList(),
+            publishedSnapshots = emptyList(),
+            currentUserId = "rA",
+        )
+
+        val pointA = GpsLogPoint(
+            gameId = "g5_pub",
+            playerId = "rA",
+            playerName = "逃A",
+            latitude = 35.6812,
+            longitude = 139.7671,
+            mapX = 0.7f,
+            mapY = 0.5f,
+            accuracyMeters = 10f,
+            speedMps = 1f,
+            recordedAtMillis = firstDue - 1_000L,
+        )
+        val pointB = pointA.copy(playerId = "rB", playerName = "逃B")
+
+        // Team A: 1回目公開時刻(start + 15m)はSKIP報酬により免除され、次の公開は start + 30m
+        assertEquals(start + 2 * intervalMs, computeNextPublishAtMillis(session, "rA"))
+        val eligibilitySkipA = evaluatePublishEligibility(session, "rA", pointA, isOnline = true, simulatedOffline = false, nowMillis = firstDue)
+        assertFalse(eligibilitySkipA.shouldPublish)
+
+        // Team B: 10分延期報酬により start + 15m ではまだ公開されず、start + 25m 経過後に公開可能になる
+        assertEquals(start + intervalMs + 10 * 60_000L, computeNextPublishAtMillis(session, "rB"))
+        assertFalse(evaluatePublishEligibility(session, "rB", pointB, isOnline = true, simulatedOffline = false, nowMillis = firstDue).shouldPublish)
+        val pointBAfterDelay = pointB.copy(recordedAtMillis = start + intervalMs + 10 * 60_000L + 1_000L)
+        assertTrue(
+            evaluatePublishEligibility(
+                session = session,
+                uid = "rB",
+                latestPoint = pointBAfterDelay,
+                isOnline = true,
+                simulatedOffline = false,
+                nowMillis = start + intervalMs + 10 * 60_000L + 2_000L,
+            ).shouldPublish
+        )
+    }
+
+    @Test
+    fun `stage5 buildTacticalMapOverlay renders ONI radar only while reveal active`() {
+        val oni = PlayerParticipant("o1", "鬼", PlayerRole.ONI, DEFAULT_ONI_TEAM_ID, latitude = 35.6812, longitude = 139.7671)
+        val runner = PlayerParticipant("r1", "逃1", PlayerRole.RUNNER, "team_a", latitude = 35.6896, longitude = 139.7006)
+        val missionA = MissionItem("tm_team_a_0", "秋葉原突破", "説明", MissionType.STATION_ARRIVAL, "秋葉原", teamId = "team_a")
+
+        val revealedOverlay = buildTacticalMapOverlay(
+            viewerRole = PlayerRole.RUNNER,
+            selfPlayer = runner,
+            oniPlayers = listOf(oni),
+            showOniLocations = true,
+            activeMissions = listOf(missionA),
+        )
+        assertTrue(revealedOverlay.markers.any { it.category == MapMarkerCategory.ONI })
+        assertTrue(revealedOverlay.markers.any { it.category == MapMarkerCategory.MISSION })
+
+        val hiddenOverlay = buildTacticalMapOverlay(
+            viewerRole = PlayerRole.RUNNER,
+            selfPlayer = runner,
+            oniPlayers = listOf(oni),
+            showOniLocations = false,
+            activeMissions = listOf(missionA),
+        )
+        assertTrue(hiddenOverlay.markers.none { it.category == MapMarkerCategory.ONI })
+        assertTrue(hiddenOverlay.markers.any { it.category == MapMarkerCategory.MISSION })
     }
 }

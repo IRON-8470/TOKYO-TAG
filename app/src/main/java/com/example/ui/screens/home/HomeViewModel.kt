@@ -108,6 +108,12 @@ class HomeViewModel(
         authGateway.clearAuthError()
     }
 
+    fun refreshOnResume() {
+        viewModelScope.launch {
+            gameRepository.refreshActiveGameOnResume()
+        }
+    }
+
     companion object {
         fun factory(
             gameRepository: GameRepository,

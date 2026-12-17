@@ -10,6 +10,7 @@ import com.example.data.repository.LocationRepository
 import com.example.domain.model.GameSession
 import com.example.domain.model.GameStatus
 import com.example.domain.model.GpsStatus
+import com.example.domain.model.PlayerRole
 import com.example.domain.model.SyncState
 import com.example.service.LocationTrackingService
 import kotlinx.coroutines.delay
@@ -22,6 +23,13 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+data class FeedbackPopup(
+    val id: Long,
+    val message: String,
+    val isError: Boolean,
+)
 
 data class ActiveGameUiState(
     val isLoading: Boolean = true,
@@ -30,12 +38,15 @@ data class ActiveGameUiState(
     val syncState: SyncState = SyncState.LOCAL_DEMO,
     val unsyncedLogCount: Int = 0,
     val simulatedOffline: Boolean = false,
+    val isNetworkOnline: Boolean = true,
     val nowMillis: Long = System.currentTimeMillis(),
     val isBusy: Boolean = false,
-    val feedbackBanner: String? = null,
-    val isErrorFeedback: Boolean = false,
+    val feedbackPopup: FeedbackPopup? = null,
     val gpsDisplayState: UiGpsDisplayState = UiGpsDisplayState.NormalActive,
-)
+) {
+    val isOffline: Boolean
+        get() = simulatedOffline || !isNetworkOnline || syncState == SyncState.OFFLINE
+}
 
 class ActiveGameViewModel(
     private val gameId: String,
@@ -46,10 +57,15 @@ class ActiveGameViewModel(
 
     private val _nowMillis = MutableStateFlow(System.currentTimeMillis())
     private val _isBusy = MutableStateFlow(false)
-    private val _feedback = MutableStateFlow<Pair<String, Boolean>?>(null)
+    private val _networkOnline = MutableStateFlow(true)
+    private val _feedbackPopup = MutableStateFlow<FeedbackPopup?>(null)
+    private val feedbackSeq = AtomicLong(0L)
     private val debounceEvaluator = StatusDebounceEvaluator()
     private var lastAutoTimeoutAttemptAtMillis = 0L
     private var isAutoTimeoutInFlight = false
+    private var rejectionBaselineInitialized = false
+    private val knownRejectedAtByTeamId = mutableMapOf<String, Long>()
+    private var wasOffline: Boolean? = null
 
     private val sessionLoadFlow = gameRepository.observeGameById(gameId)
         .map<GameSession?, Pair<Boolean, GameSession?>> { session -> false to session }
@@ -61,9 +77,10 @@ class ActiveGameViewModel(
         gameRepository.syncState,
         locationRepository.unsyncedCount,
         gameRepository.simulatedOffline,
+        _networkOnline,
         _nowMillis,
         _isBusy,
-        _feedback,
+        _feedbackPopup,
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val loadPair = values[0] as Pair<Boolean, GameSession?>
@@ -71,10 +88,10 @@ class ActiveGameViewModel(
         val sync = values[2] as SyncState
         val unsynced = values[3] as Int
         val offline = values[4] as Boolean
-        val now = values[5] as Long
-        val busy = values[6] as Boolean
-        @Suppress("UNCHECKED_CAST")
-        val fb = values[7] as Pair<String, Boolean>?
+        val netOnline = values[5] as Boolean
+        val now = values[6] as Long
+        val busy = values[7] as Boolean
+        val popup = values[8] as FeedbackPopup?
 
         val gpsDisplay = debounceEvaluator.evaluateGps(gps, gps.isTrackingActive)
 
@@ -85,10 +102,10 @@ class ActiveGameViewModel(
             syncState = sync,
             unsyncedLogCount = unsynced,
             simulatedOffline = offline,
+            isNetworkOnline = netOnline,
             nowMillis = now,
             isBusy = busy,
-            feedbackBanner = fb?.first,
-            isErrorFeedback = fb?.second ?: false,
+            feedbackPopup = popup,
             gpsDisplayState = gpsDisplay,
         )
     }.stateIn(
@@ -103,6 +120,70 @@ class ActiveGameViewModel(
                 _nowMillis.value = System.currentTimeMillis()
                 delay(1000L)
             }
+        }
+        viewModelScope.launch {
+            gameRepository.observeGameById(gameId).collect { session ->
+                if (session == null) return@collect
+                val currentRejected = session.runnerTeams
+                    .filter { it.isCaptureRequestRejected }
+                    .associate { it.teamId to (it.captureRejectedAtMillis ?: -1L) }
+                if (!rejectionBaselineInitialized) {
+                    knownRejectedAtByTeamId.clear()
+                    knownRejectedAtByTeamId.putAll(currentRejected)
+                    rejectionBaselineInitialized = true
+                } else {
+                    if (session.currentUser?.role == PlayerRole.ONI && session.status == GameStatus.ACTIVE) {
+                        val newlyRejectedTeam = session.runnerTeams.firstOrNull { team ->
+                            team.isCaptureRequestRejected &&
+                                knownRejectedAtByTeamId[team.teamId] != (team.captureRejectedAtMillis ?: -1L)
+                        }
+                        if (newlyRejectedTeam != null) {
+                            val byName = newlyRejectedTeam.captureRejectedByPlayerName?.takeIf { it.isNotBlank() }
+                            val msg = if (byName != null) {
+                                "${newlyRejectedTeam.teamName}（${byName}）が確保を拒否しました"
+                            } else {
+                                "${newlyRejectedTeam.teamName} が確保を拒否しました"
+                            }
+                            showFeedback(msg, isError = true)
+                        }
+                    }
+                    knownRejectedAtByTeamId.clear()
+                    knownRejectedAtByTeamId.putAll(currentRejected)
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                _networkOnline,
+                gameRepository.simulatedOffline,
+                gameRepository.syncState,
+            ) { online, simulated, sync ->
+                simulated || !online || sync == SyncState.OFFLINE
+            }.collect { offline ->
+                val prev = wasOffline
+                wasOffline = offline
+                if ((prev == null && offline) || (prev == false && offline)) {
+                    showFeedback("オフライン状態です", isError = true)
+                }
+            }
+        }
+    }
+
+    private fun showFeedback(message: String, isError: Boolean = false) {
+        _feedbackPopup.value = FeedbackPopup(
+            id = feedbackSeq.incrementAndGet(),
+            message = message,
+            isError = isError,
+        )
+    }
+
+    fun updateNetworkOnline(isOnline: Boolean) {
+        _networkOnline.value = isOnline
+    }
+
+    fun refreshOnResume() {
+        viewModelScope.launch {
+            gameRepository.refreshActiveGameOnResume()
         }
     }
 
@@ -133,89 +214,219 @@ class ActiveGameViewModel(
         LocationTrackingService.stop(context)
     }
 
-    fun clearFeedback() {
-        _feedback.value = null
+    fun clearFeedback(popupId: Long? = null) {
+        val current = _feedbackPopup.value ?: return
+        if (popupId == null || current.id == popupId) {
+            _feedbackPopup.value = null
+        }
     }
 
     fun requestCaptureTeam(teamId: String) {
+        if (_isBusy.value) return
+        val session = uiState.value.session
+        if (session?.status != GameStatus.ACTIVE) {
+            showFeedback("終了後のゲームでは確保確認を送信できません", isError = true)
+            return
+        }
+        val target = session.runnerTeams.firstOrNull { it.teamId == teamId }
+        if (target == null || target.isCaptured) {
+            showFeedback("すでに確保済みのチームには送信できません", isError = true)
+            return
+        }
+        if (target.hasPendingCaptureRequest) {
+            showFeedback("${target.teamName} には既に確保確認を送信済みです", isError = true)
+            return
+        }
+        if (uiState.value.isOffline) {
+            showFeedback("オフライン状態です", isError = true)
+            return
+        }
+
+        _isBusy.value = true
         viewModelScope.launch {
-            _isBusy.value = true
-            gameRepository.requestCaptureTeam(gameId, teamId)
-                .onSuccess {
-                    _isBusy.value = false
-                    _feedback.value = "対象チームへ確保確認を送信しました（逃走者側の確認待ち）" to false
-                }
-                .onFailure { err ->
-                    _isBusy.value = false
-                    _feedback.value = (err.message ?: "確保確認の送信に失敗しました") to true
-                }
+            try {
+                gameRepository.requestCaptureTeam(gameId, teamId)
+                    .onSuccess {
+                        showFeedback("対象チームへの確保確認を送信しました", isError = false)
+                    }
+                    .onFailure { err ->
+                        showFeedback(err.message ?: "確保確認の送信に失敗しました", isError = true)
+                    }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun confirmCaptureTeam(teamId: String? = null, onGameEnded: (String) -> Unit) {
+        if (_isBusy.value) return
+        if (uiState.value.isOffline) {
+            showFeedback("オフライン状態です", isError = true)
+            return
+        }
+        _isBusy.value = true
         viewModelScope.launch {
-            _isBusy.value = true
-            gameRepository.confirmCaptureTeam(gameId, teamId)
-                .onSuccess { updated ->
-                    _isBusy.value = false
-                    if (updated.status != GameStatus.ACTIVE) {
-                        onGameEnded(updated.id)
-                    } else {
-                        _feedback.value = "確保が確認され、チーム捕獲が確定しました！" to false
+            try {
+                gameRepository.confirmCaptureTeam(gameId, teamId)
+                    .onSuccess { updated ->
+                        if (updated.status != GameStatus.ACTIVE) {
+                            onGameEnded(updated.id)
+                        } else {
+                            showFeedback("確保が承認され、チーム捕獲が確定しました！", isError = false)
+                        }
                     }
-                }
-                .onFailure { err ->
-                    _isBusy.value = false
-                    _feedback.value = (err.message ?: "確保の確定に失敗しました") to true
-                }
+                    .onFailure { err ->
+                        showFeedback(err.message ?: "確保の確定に失敗しました", isError = true)
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun rejectCaptureTeam(teamId: String? = null) {
+        if (_isBusy.value) return
+        if (uiState.value.isOffline) {
+            showFeedback("オフライン状態です", isError = true)
+            return
+        }
+        _isBusy.value = true
+        viewModelScope.launch {
+            try {
+                gameRepository.rejectCaptureTeam(gameId, teamId)
+                    .onSuccess {
+                        showFeedback("確保依頼を拒否しました", isError = false)
+                    }
+                    .onFailure { err ->
+                        showFeedback(err.message ?: "確保依頼の拒否に失敗しました", isError = true)
+                    }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun reportMissionComplete(missionId: String, photoUri: String?) {
+        if (_isBusy.value) return
+        val session = uiState.value.session
+        if (session?.status != GameStatus.ACTIVE) {
+            showFeedback("終了後のゲームではミッション報告できません", isError = true)
+            return
+        }
+        if (uiState.value.isOffline) {
+            showFeedback("オフライン状態です", isError = true)
+            return
+        }
+        val me = session.currentUser
+        if (me == null || me.role != PlayerRole.RUNNER || me.isCaptured) {
+            showFeedback("生存中の逃走者チームのみ達成報告できます", isError = true)
+            return
+        }
+        val target = session.activeMissions.firstOrNull { it.id == missionId }
+        if (target == null || target.isCompleted) {
+            showFeedback("このミッションはすでに達成済みです", isError = true)
+            return
+        }
+        if (target.teamId != null && target.teamId != me.teamId) {
+            showFeedback("自チームのミッションのみ達成報告できます", isError = true)
+            return
+        }
+        _isBusy.value = true
         viewModelScope.launch {
-            _isBusy.value = true
-            gameRepository.reportMissionComplete(gameId, missionId, photoUri)
-                .onSuccess {
-                    _isBusy.value = false
-                    _feedback.value = "ミッション達成を記録し、報酬を確認しました。" to false
-                }
-                .onFailure { err ->
-                    _isBusy.value = false
-                    _feedback.value = (err.message ?: "送信に失敗しました") to true
-                }
+            try {
+                gameRepository.reportMissionComplete(gameId, missionId, photoUri)
+                    .onSuccess {
+                        showFeedback("ミッション達成を記録し、報酬を確認しました。", isError = false)
+                    }
+                    .onFailure { err ->
+                        showFeedback(err.message ?: "送信に失敗しました", isError = true)
+                    }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun issueNextMission() {
+        if (_isBusy.value) return
+        val session = uiState.value.session
+        if (session?.status != GameStatus.ACTIVE) {
+            showFeedback("終了後のゲームではミッションを引けません", isError = true)
+            return
+        }
+        if (uiState.value.isOffline) {
+            showFeedback("オフライン状態です", isError = true)
+            return
+        }
+        val me = session.currentUser
+        if (me == null || me.role != PlayerRole.RUNNER || me.isCaptured) {
+            showFeedback("生存中の逃走者チームのみミッションを引けます", isError = true)
+            return
+        }
+        _isBusy.value = true
         viewModelScope.launch {
-            gameRepository.issueNextMission(gameId)
-                .onSuccess { _feedback.value = "新しいミッションが発行されました。" to false }
-                .onFailure { err -> _feedback.value = (err.message ?: "発行できませんでした") to true }
+            try {
+                gameRepository.issueNextMission(gameId)
+                    .onSuccess { showFeedback("新しいミッションが発行されました。", isError = false) }
+                    .onFailure { err -> showFeedback(err.message ?: "発行できませんでした", isError = true) }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun useReward(rewardId: String, onComplete: () -> Unit = {}) {
+        if (_isBusy.value) return
+        val session = uiState.value.session
+        if (session?.status != GameStatus.ACTIVE) {
+            showFeedback("終了後のゲームでは報酬を使用できません", isError = true)
+            onComplete()
+            return
+        }
+        if (uiState.value.isOffline) {
+            showFeedback("オフライン状態です", isError = true)
+            onComplete()
+            return
+        }
+        val me = session.currentUser
+        if (me == null || me.role != PlayerRole.RUNNER || me.isCaptured) {
+            showFeedback("生存中の逃走者チームのみ報酬を使用できます", isError = true)
+            onComplete()
+            return
+        }
+        val target = session.earnedRewards.firstOrNull { it.id == rewardId }
+        if (target == null || target.remainingUses <= 0) {
+            showFeedback("この報酬はすでに使用済みです", isError = true)
+            onComplete()
+            return
+        }
+        if (target.teamId != null && target.teamId != me.teamId) {
+            showFeedback("自チームの報酬のみ使用できます", isError = true)
+            onComplete()
+            return
+        }
+        _isBusy.value = true
         viewModelScope.launch {
-            _isBusy.value = true
-            gameRepository.useReward(gameId, rewardId)
-                .onSuccess {
-                    _isBusy.value = false
-                    _feedback.value = "権利の使用が確定し、効果を適用しました。" to false
-                    onComplete()
-                }
-                .onFailure { err ->
-                    _isBusy.value = false
-                    _feedback.value = (err.message ?: "使用できませんでした") to true
-                    onComplete()
-                }
+            try {
+                gameRepository.useReward(gameId, rewardId)
+                    .onSuccess {
+                        showFeedback("権利の使用が確定し、効果を適用しました。", isError = false)
+                    }
+                    .onFailure { err ->
+                        showFeedback(err.message ?: "使用できませんでした", isError = true)
+                    }
+            } finally {
+                _isBusy.value = false
+                onComplete()
+            }
         }
     }
 
     fun publishSnapshotNow() {
         viewModelScope.launch {
             gameRepository.publishLocationSnapshotNow(gameId)
-                .onSuccess { _feedback.value = "位置情報スナップショットを更新しました。" to false }
-                .onFailure { err -> _feedback.value = (err.message ?: "更新エラー") to true }
+                .onSuccess { showFeedback("位置情報スナップショットを更新しました。", isError = false) }
+                .onFailure { err -> showFeedback(err.message ?: "更新エラー", isError = true) }
         }
     }
 
@@ -224,7 +435,7 @@ class ActiveGameViewModel(
             gameRepository.switchDemoPerspectiveRole(gameId)
                 .onSuccess { session ->
                     val role = session.currentUser?.role?.labelJa ?: ""
-                    _feedback.value = "デモ視点を「$role」に切り替えました。" to false
+                    showFeedback("デモ視点を「$role」に切り替えました。", isError = false)
                 }
         }
     }
@@ -235,13 +446,14 @@ class ActiveGameViewModel(
         viewModelScope.launch {
             if (!next) {
                 val flushed = locationRepository.flushUnsyncedLogsToBackend(isOnline = true)
-                _feedback.value = if (flushed > 0) {
-                    "オンライン復帰：未送信GPSログ ${flushed}件を同期しました。" to false
-                } else {
-                    "オンライン状態に戻りました。" to false
-                }
-            } else {
-                _feedback.value = "オフライン状態：重要な操作はサーバー応答まで確定しません。" to true
+                showFeedback(
+                    if (flushed > 0) {
+                        "オンライン復帰：未送信GPSログ ${flushed}件を同期しました。"
+                    } else {
+                        "オンライン状態に戻りました。"
+                    },
+                    isError = false,
+                )
             }
         }
     }
@@ -279,7 +491,7 @@ class ActiveGameViewModel(
                     }
                 }
                 .onFailure { err ->
-                    _feedback.value = (err.message ?: "終了処理に失敗しました") to true
+                    showFeedback(err.message ?: "終了処理に失敗しました", isError = true)
                 }
         }
     }

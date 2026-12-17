@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.repository.GameRepository
 import com.example.domain.model.GameRuleConfig
 import com.example.domain.model.GameSession
+import com.example.domain.model.MissionItem
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.RoleAssignmentMode
 import com.example.domain.model.TeamFormationMode
@@ -216,6 +217,7 @@ class LobbyViewModel(
         autoOniTeamCount: Int,
         autoRunnerTeamCount: Int,
         rules: GameRuleConfig,
+        missionTemplates: List<MissionItem>? = null,
         onSaved: () -> Unit,
     ) {
         val roleAssignmentMode = if (teamFormationMode == TeamFormationMode.AUTO) {
@@ -240,6 +242,7 @@ class LobbyViewModel(
                 autoRunnerTeamCount = autoRunnerTeamCount,
                 roleAssignmentMode = roleAssignmentMode,
                 rules = rules,
+                missionTemplates = missionTemplates,
             ).onSuccess {
                 _isBusy.value = false
                 _statusMessage.value = "待機ルームの設定を更新しました"

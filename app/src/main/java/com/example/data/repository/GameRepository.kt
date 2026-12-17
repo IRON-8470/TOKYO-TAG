@@ -4,6 +4,7 @@ import com.example.domain.model.CreateGameDraft
 import com.example.domain.model.GameRuleConfig
 import com.example.domain.model.GameSession
 import com.example.domain.model.GpsLogPoint
+import com.example.domain.model.MissionItem
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.RoleAssignmentMode
 import com.example.domain.model.SyncState
@@ -79,6 +80,7 @@ interface GameRepository {
         autoRunnerTeamCount: Int,
         roleAssignmentMode: RoleAssignmentMode,
         rules: GameRuleConfig,
+        missionTemplates: List<MissionItem>? = null,
     ): Result<GameSession>
 
     suspend fun dissolveLobby(gameId: String): Result<Unit>
@@ -87,6 +89,8 @@ interface GameRepository {
 
     suspend fun requestCaptureTeam(gameId: String, teamId: String): Result<GameSession>
     suspend fun confirmCaptureTeam(gameId: String, teamId: String? = null): Result<GameSession>
+    suspend fun rejectCaptureTeam(gameId: String, teamId: String? = null): Result<GameSession>
+    suspend fun refreshActiveGameOnResume() {}
     suspend fun reportMissionComplete(gameId: String, missionId: String, proofPhotoUri: String?): Result<GameSession>
     suspend fun issueNextMission(gameId: String): Result<GameSession>
     suspend fun useReward(gameId: String, rewardId: String): Result<GameSession>

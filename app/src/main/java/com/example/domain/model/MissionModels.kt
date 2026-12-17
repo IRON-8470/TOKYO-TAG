@@ -40,6 +40,17 @@ enum class RewardType(
     ),
 }
 
+enum class RewardStatus(val labelJa: String) {
+    AVAILABLE("使用可能"),
+    ACTIVE_EFFECT("効果発動中"),
+    EXHAUSTED("使用済み");
+
+    companion object {
+        fun fromRaw(raw: String?): RewardStatus =
+            entries.firstOrNull { it.name == raw } ?: AVAILABLE
+    }
+}
+
 data class MissionItem(
     val id: String,
     val title: String,
@@ -58,7 +69,14 @@ data class MissionItem(
     val completedByPlayerName: String? = null,
     val completedAtMillis: Long? = null,
     val proofPhotoUri: String? = null,
-)
+    val templateId: String = id,
+    val teamId: String? = null,
+    val teamName: String? = null,
+    val rewardId: String? = null,
+) {
+    val isCompleted: Boolean
+        get() = status == MissionStatus.COMPLETED
+}
 
 data class RewardItem(
     val id: String,
@@ -69,12 +87,32 @@ data class RewardItem(
     val maxUses: Int = type.defaultUses,
     val grantedAtMillis: Long,
     val sourceMissionTitle: String,
-)
+    val teamId: String? = null,
+    val teamName: String? = null,
+    val sourceMissionDocId: String? = null,
+    val status: RewardStatus = if (remainingUses > 0) RewardStatus.AVAILABLE else RewardStatus.EXHAUSTED,
+    val effectUntilMillis: Long? = null,
+    val effectConsumed: Boolean = false,
+    val lastUsedByPlayerId: String? = null,
+    val lastUsedByPlayerName: String? = null,
+    val lastUsedAtMillis: Long? = null,
+) {
+    fun isEffectCurrentlyActive(nowMillis: Long): Boolean =
+        effectUntilMillis != null && effectUntilMillis > nowMillis && !effectConsumed
+
+    fun effectiveStatus(nowMillis: Long): RewardStatus = when {
+        remainingUses > 0 -> RewardStatus.AVAILABLE
+        isEffectCurrentlyActive(nowMillis) -> RewardStatus.ACTIVE_EFFECT
+        else -> RewardStatus.EXHAUSTED
+    }
+}
 
 enum class GameEventType(val labelJa: String) {
     GAME_STARTED("ゲーム開始"),
     GAME_ENDED("ゲーム終了"),
     GAME_ABORTED("ゲーム中止"),
+    CAPTURE_REQUESTED("確保確認依頼"),
+    CAPTURE_REJECTED("確保依頼拒否"),
     PLAYER_CAPTURED("逃走者チーム捕獲"),
     LOCATION_PUBLISHED("位置情報公開"),
     MISSION_ISSUED("ミッション発行"),

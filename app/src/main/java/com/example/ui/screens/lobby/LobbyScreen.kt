@@ -85,6 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.TokyoTransitCatalog
 import com.example.domain.model.DEFAULT_ONI_TEAM_ID
 import com.example.domain.model.DEFAULT_ONI_TEAM_NAME
 import com.example.domain.model.GameRuleConfig
@@ -102,6 +103,7 @@ import com.example.domain.model.MIN_MISSION_INTERVAL_MINUTES
 import com.example.domain.model.MIN_OVERRIDE_USES
 import com.example.domain.model.MIN_PLAYERS
 import com.example.domain.model.MIN_PUBLISH_INTERVAL_MINUTES
+import com.example.domain.model.MissionItem
 import com.example.domain.model.PlayerParticipant
 import com.example.domain.model.PlayerRole
 import com.example.domain.model.RUNNER_TEAM_PRESETS
@@ -110,8 +112,10 @@ import com.example.domain.model.formatDurationBetweenJa
 import com.example.domain.model.formatScheduleJst
 import com.example.domain.model.validateGameSchedule
 import com.example.domain.model.validateTeamFormation
+import com.example.ui.components.CustomMissionBuilderDialog
 import com.example.ui.components.DateTimeRangePickerSection
 import com.example.ui.components.FlexibleNumberInputRow
+import com.example.ui.components.MissionTemplateSelectionBlock
 import com.example.ui.components.RoleBadge
 import com.example.ui.components.formatCountdown
 import com.example.ui.theme.DeepNavy
@@ -121,6 +125,7 @@ import com.example.ui.theme.StatusOnlineGreen
 import com.example.ui.theme.TacticalAmber
 import com.example.ui.theme.TransitTeal
 import kotlinx.coroutines.delay
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -529,6 +534,43 @@ fun LobbyScreen(
                 }
             }
 
+            // 2.8. ミッション・報酬ルール概要
+            item {
+                val templates = session.missionTemplates.ifEmpty { session.availableMissionPool }
+                val mr = session.rules.missionRule
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("lobby_mission_summary_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = if (mr.missionsEnabled) {
+                                "ミッション: ON（候補 ${templates.size}件・最大同時 ${mr.maxConcurrentMissions}件・報酬${if (mr.rewardsEnabled) "あり" else "なし"}）"
+                            } else {
+                                "ミッション: OFF"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (mr.missionsEnabled && templates.isNotEmpty()) {
+                            Text(
+                                text = templates.joinToString(" / ") {
+                                    "${it.title}(${it.targetStationName})"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
             // 3. 参加者一覧（名前の右のボタンから直接 鬼 / 逃走者チームA〜D を選択）
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -630,7 +672,7 @@ fun LobbyScreen(
             session = session,
             isSaving = state.isBusy,
             onDismiss = { showSettingsSheet = false },
-            onSave = { title, area, startMillis, endMillis, oniCount, runnerCount, maxPlayers, rules ->
+            onSave = { title, area, startMillis, endMillis, oniCount, runnerCount, maxPlayers, rules, missionTemplates ->
                 viewModel.saveLobbySettings(
                     title = title,
                     areaLabel = area,
@@ -643,6 +685,7 @@ fun LobbyScreen(
                     autoOniTeamCount = 1,
                     autoRunnerTeamCount = 1,
                     rules = rules,
+                    missionTemplates = missionTemplates,
                     onSaved = { showSettingsSheet = false },
                 )
             },
@@ -856,8 +899,15 @@ private fun LobbySettingsSheet(
         runnerCount: Int,
         maxPlayers: Int,
         rules: GameRuleConfig,
+        missionTemplates: List<MissionItem>,
     ) -> Unit,
 ) {
+    val standardPool = remember { TokyoTransitCatalog.defaultMissionPool() }
+    val initialTemplates = remember(session.id) {
+        session.missionTemplates.ifEmpty {
+            session.availableMissionPool.ifEmpty { standardPool }
+        }
+    }
     var title by remember(session.id) { mutableStateOf(session.title) }
     var areaLabel by remember(session.id) { mutableStateOf(session.areaLabel) }
     var startTimeMillis by remember(session.id) { mutableStateOf<Long?>(session.startTimeMillis) }
@@ -875,7 +925,20 @@ private fun LobbySettingsSheet(
     var missionInterval by remember(session.id) { mutableIntStateOf(session.rules.missionRule.issueIntervalMinutes) }
     var maxConcurrentMissions by remember(session.id) { mutableIntStateOf(session.rules.missionRule.maxConcurrentMissions) }
     var rewardsEnabled by remember(session.id) { mutableStateOf(session.rules.missionRule.rewardsEnabled) }
+    var selectedStandardIds by remember(session.id) {
+        mutableStateOf(
+            initialTemplates.filter { !it.isCustom }.map { it.templateId.ifBlank { it.id } }.toSet()
+        )
+    }
+    var customMissions by remember(session.id) {
+        mutableStateOf(initialTemplates.filter { it.isCustom })
+    }
+    var showCustomMissionDialog by remember { mutableStateOf(false) }
 
+    val resolvedTemplates = remember(selectedStandardIds, customMissions, standardPool) {
+        standardPool.filter { it.id in selectedStandardIds } + customMissions
+    }
+    val missionsValid = !missionsEnabled || resolvedTemplates.isNotEmpty()
     val scheduleValidation = validateGameSchedule(startTimeMillis, endTimeMillis)
     val totalCapacity = (oniCount + runnerCount).coerceIn(MIN_PLAYERS, MAX_PLAYERS)
     val requiredMinCapacity = maxOf(MIN_PLAYERS, session.participants.size)
@@ -1074,6 +1137,32 @@ private fun LobbySettingsSheet(
                     Text("達成時の報酬", style = MaterialTheme.typography.titleSmall)
                     Switch(checked = rewardsEnabled, onCheckedChange = { rewardsEnabled = it })
                 }
+                MissionTemplateSelectionBlock(
+                    selectedStandardIds = selectedStandardIds,
+                    customMissions = customMissions,
+                    onToggleStandard = { id ->
+                        selectedStandardIds = if (id in selectedStandardIds) {
+                            selectedStandardIds - id
+                        } else if (selectedStandardIds.size + customMissions.size < 30) {
+                            selectedStandardIds + id
+                        } else {
+                            selectedStandardIds
+                        }
+                    },
+                    onSelectAllStandard = {
+                        val slots = (30 - customMissions.size).coerceAtLeast(0)
+                        selectedStandardIds = standardPool.map { it.id }.take(slots).toSet()
+                    },
+                    onClearStandard = { selectedStandardIds = emptySet() },
+                    onAddCustomClick = {
+                        dismissTextTools()
+                        showCustomMissionDialog = true
+                    },
+                    onRemoveCustom = { id ->
+                        customMissions = customMissions.filterNot { it.id == id }
+                    },
+                    testTagPrefix = "lobby_mission",
+                )
             }
 
             Row(
@@ -1143,9 +1232,10 @@ private fun LobbySettingsSheet(
                             runnerCount.coerceIn(1, 50),
                             totalCapacity,
                             updatedRules,
+                            resolvedTemplates,
                         )
                     },
-                    enabled = !isSaving && title.isNotBlank() && scheduleValidation.isValid && capacityValid,
+                    enabled = !isSaving && title.isNotBlank() && scheduleValidation.isValid && capacityValid && missionsValid,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -1154,6 +1244,30 @@ private fun LobbySettingsSheet(
                 ) { Text("設定を保存") }
             }
         }
+    }
+
+    if (showCustomMissionDialog) {
+        CustomMissionBuilderDialog(
+            onDismiss = { showCustomMissionDialog = false },
+            onSave = { mTitle, mDesc, mType, mStation, mReward ->
+                if (selectedStandardIds.size + customMissions.size < 30 && mTitle.isNotBlank()) {
+                    val station = TokyoTransitCatalog.stationByName(mStation)
+                    val newCustom = MissionItem(
+                        id = "m_custom_${UUID.randomUUID().toString().take(6)}",
+                        title = mTitle.trim(),
+                        description = mDesc.trim().ifBlank { "${station.nameJa}駅周辺でのミッション条件を達成せよ。" },
+                        type = mType,
+                        targetStationName = station.nameJa,
+                        targetMapX = station.mapX,
+                        targetMapY = station.mapY,
+                        rewardType = mReward,
+                        isCustom = true,
+                    )
+                    customMissions = customMissions + newCustom
+                }
+                showCustomMissionDialog = false
+            },
+        )
     }
 }
 

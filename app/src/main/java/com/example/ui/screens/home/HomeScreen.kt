@@ -56,9 +56,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.domain.model.AppPlayMode
+import com.example.domain.model.PlayerRole
 import com.example.ui.components.RoleBadge
 import com.example.ui.components.SyncStatusPill
 import com.example.ui.components.formatCountdown
@@ -85,6 +88,10 @@ fun HomeScreen(
     val context = LocalContext.current
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var showModeDialog by remember { mutableStateOf(false) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshOnResume()
+    }
 
     LaunchedEffect(state.activeGame?.id) {
         while (true) {
@@ -327,6 +334,25 @@ fun HomeScreen(
                             fontWeight = FontWeight.Bold,
                         )
 
+                        val pendingCaptureTeam = if (me?.role == PlayerRole.RUNNER) {
+                            active.pendingCaptureRequestForCurrentUserTeam
+                        } else null
+                        if (pendingCaptureTeam != null) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "⚠ 確保確認が届いています（タップして回答してください）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -338,6 +364,7 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleLarge,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
                             )
                             Text(
                                 text = "逃走者チーム残 ${active.activeRunnerTeams.size}",
@@ -360,7 +387,10 @@ fun HomeScreen(
                         ) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
-                            Text("ゲーム画面へ戻る", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = if (pendingCaptureTeam != null) "確保確認に回答する" else "ゲーム画面へ戻る",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
                         }
                     }
                 }
