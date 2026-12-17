@@ -1,0 +1,882 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL PRIMITIVE HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidJoinCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[0-9]{6}$');
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function gameDoc(gameId) {
+      return get(/databases/$(database)/documents/games/$(gameId)).data;
+    }
+
+    function gameAfterDoc(gameId) {
+      return getAfter(/databases/$(database)/documents/games/$(gameId)).data;
+    }
+
+    function isGameMember(gameId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/games/$(gameId)) &&
+             request.auth.uid in gameDoc(gameId).memberUids;
+    }
+
+    function isGameHost(gameId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/games/$(gameId)) &&
+             gameDoc(gameId).createdByUid == request.auth.uid;
+    }
+
+    function isMemberDocExists(gameId, uid) {
+      return exists(/databases/$(database)/documents/games/$(gameId)/members/$(uid));
+    }
+
+    function memberDoc(gameId, uid) {
+      return get(/databases/$(database)/documents/games/$(gameId)/members/$(uid)).data;
+    }
+
+    function isTeamDocExists(gameId, teamId) {
+      return exists(/databases/$(database)/documents/games/$(gameId)/teams/$(teamId));
+    }
+
+    function teamDoc(gameId, teamId) {
+      return get(/databases/$(database)/documents/games/$(gameId)/teams/$(teamId)).data;
+    }
+
+    function teamAfterDoc(gameId, teamId) {
+      return getAfter(/databases/$(database)/documents/games/$(gameId)/teams/$(teamId)).data;
+    }
+
+    function isTeamConfirmingCapture(gameId, teamId) {
+      return isTeamDocExists(gameId, teamId) &&
+             teamDoc(gameId, teamId).get('captureRequestStatus', 'NONE') == 'PENDING' &&
+             teamAfterDoc(gameId, teamId).status == 'CAPTURED';
+    }
+
+    function canRunnerConfirmLastTeamCapture(gameId) {
+      return isSignedIn() &&
+             isGameMember(gameId) &&
+             isMemberDocExists(gameId, request.auth.uid) &&
+             memberDoc(gameId, request.auth.uid).role == 'RUNNER' &&
+             memberDoc(gameId, request.auth.uid).get('teamId', null) is string &&
+             isValidId(memberDoc(gameId, request.auth.uid).teamId) &&
+             isTeamConfirmingCapture(gameId, memberDoc(gameId, request.auth.uid).teamId);
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'displayName', 'profileImage', 'createdAt', 'updatedAt']) &&
+             data.uid is string && data.uid == uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40 &&
+             (!('profileImage' in data) || data.profileImage == null || (data.profileImage is string && data.profileImage.size() <= 500)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidJoinCodeDoc(data) {
+      return data.keys().hasAll(['gameId', 'hostUid', 'status', 'maxPlayers', 'memberCount', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['gameId', 'hostUid', 'status', 'maxPlayers', 'memberCount', 'createdAt', 'updatedAt']) &&
+             isValidId(data.gameId) &&
+             isValidId(data.hostUid) &&
+             data.status in ['LOBBY', 'READY', 'RUNNING', 'CAPTURED', 'TIME_OVER', 'CANCELLED'] &&
+             data.maxPlayers is int && data.maxPlayers >= 2 && data.maxPlayers <= 100 &&
+             data.memberCount is int && data.memberCount >= 0 && data.memberCount <= data.maxPlayers &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidRulesMap(rules) {
+      return rules is map &&
+             rules.size() == 19 &&
+             rules.keys().hasAll([
+               'publishIntervalMinutes',
+               'publishMethod',
+               'gpsLoggingEnabled',
+               'gpsUpdateIntervalSeconds',
+               'stationLimitEnabled',
+               'maxConsecutiveStations',
+               'tempOverrideAllowed',
+               'maxOverrideUses',
+               'extraTransitRuleNote',
+               'extraTransitRuleEnabled',
+               'visualConfirmationRequired',
+               'preventGpsAutoCapture',
+               'teamBatchCapture',
+               'missionsEnabled',
+               'issueIntervalMinutes',
+               'maxConcurrentMissions',
+               'selectionMethod',
+               'rewardsEnabled',
+               'rewardDrawMode'
+             ]) &&
+             rules.publishIntervalMinutes is int && rules.publishIntervalMinutes >= 1 && rules.publishIntervalMinutes <= 10080 &&
+             rules.publishMethod == 'SNAPSHOT_INTERVAL' &&
+             rules.gpsLoggingEnabled is bool &&
+             rules.gpsUpdateIntervalSeconds is int && rules.gpsUpdateIntervalSeconds >= 5 && rules.gpsUpdateIntervalSeconds <= 120 &&
+             rules.stationLimitEnabled is bool &&
+             rules.maxConsecutiveStations is int && rules.maxConsecutiveStations >= 1 && rules.maxConsecutiveStations <= 999 &&
+             rules.tempOverrideAllowed is bool &&
+             rules.maxOverrideUses is int && rules.maxOverrideUses >= 0 && rules.maxOverrideUses <= 99 &&
+             rules.extraTransitRuleNote is string && rules.extraTransitRuleNote.size() <= 200 &&
+             rules.extraTransitRuleEnabled is bool &&
+             rules.visualConfirmationRequired is bool &&
+             rules.preventGpsAutoCapture is bool &&
+             rules.teamBatchCapture is bool &&
+             rules.missionsEnabled is bool &&
+             rules.issueIntervalMinutes is int && rules.issueIntervalMinutes >= 1 && rules.issueIntervalMinutes <= 10080 &&
+             rules.maxConcurrentMissions is int && rules.maxConcurrentMissions >= 1 && rules.maxConcurrentMissions <= 99 &&
+             rules.selectionMethod in ['NON_REPEATING_CYCLE', 'RANDOM_POOL', 'ORDERED_LIST'] &&
+             rules.rewardsEnabled is bool &&
+             rules.rewardDrawMode in ['FIXED_PER_MISSION', 'RANDOM_POOL', 'SHARED_LIST'];
+    }
+
+    function isValidGameFields(data) {
+      return data.keys().hasAll([
+               'gameName', 'joinCode', 'status', 'areaLabel', 'createdByUid',
+               'createdAt', 'updatedAt', 'startAt', 'endAt',
+               'maxPlayers', 'oniCount', 'runnerCount',
+               'roleAssignmentMode', 'teamFormationMode',
+               'autoOniTeamCount', 'autoRunnerTeamCount',
+               'memberCount', 'memberUids', 'rules'
+             ]) &&
+             data.keys().hasOnly([
+               'gameName', 'joinCode', 'status', 'areaLabel', 'createdByUid',
+               'createdAt', 'updatedAt', 'startAt', 'endAt', 'actualStartedAt',
+               'maxPlayers', 'oniCount', 'runnerCount',
+               'roleAssignmentMode', 'teamFormationMode',
+               'autoOniTeamCount', 'autoRunnerTeamCount',
+               'memberCount', 'memberUids',
+               'winnerSide', 'winningTeamIds', 'winningTeamNames',
+               'rules'
+             ]) &&
+             data.gameName is string && data.gameName.size() >= 1 && data.gameName.size() <= 80 &&
+             isValidJoinCode(data.joinCode) &&
+             data.status in ['LOBBY', 'READY', 'RUNNING', 'CAPTURED', 'TIME_OVER', 'CANCELLED'] &&
+             data.areaLabel is string && data.areaLabel.size() >= 1 && data.areaLabel.size() <= 100 &&
+             isValidId(data.createdByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             data.startAt is timestamp &&
+             data.endAt is timestamp &&
+             data.endAt > data.startAt &&
+             (!('actualStartedAt' in data) || data.actualStartedAt == null || (data.actualStartedAt is timestamp && data.actualStartedAt <= request.time)) &&
+             data.maxPlayers is int && data.maxPlayers >= 2 && data.maxPlayers <= 100 &&
+             data.oniCount is int && data.oniCount >= 0 && data.oniCount <= data.maxPlayers &&
+             data.runnerCount is int && data.runnerCount >= 0 && data.runnerCount <= data.maxPlayers &&
+             data.roleAssignmentMode in ['RANDOM', 'MANUAL'] &&
+             data.teamFormationMode in ['AUTO', 'MANUAL'] &&
+             data.autoOniTeamCount is int && data.autoOniTeamCount >= 1 && data.autoOniTeamCount <= 50 &&
+             data.autoRunnerTeamCount is int && data.autoRunnerTeamCount >= 1 && data.autoRunnerTeamCount <= 50 &&
+             data.memberCount is int && data.memberCount >= 1 && data.memberCount <= data.maxPlayers &&
+             data.memberUids is list && data.memberUids.size() == data.memberCount &&
+             data.memberUids.size() <= 100 && data.memberUids[0] is string &&
+             (!('winnerSide' in data) || data.winnerSide == null || data.winnerSide in ['ONI', 'RUNNER', 'ABORTED']) &&
+             (!('winningTeamIds' in data) || (data.winningTeamIds is list && data.winningTeamIds.size() <= 50)) &&
+             (!('winningTeamNames' in data) || (data.winningTeamNames is list && data.winningTeamNames.size() <= 50)) &&
+             (!(data.status in ['LOBBY', 'READY', 'RUNNING']) || (!('winnerSide' in data) || data.winnerSide == null));
+    }
+
+    function isValidGameResultPayload(data) {
+      return data.keys().hasAll(['winnerSide', 'winningTeamIds', 'winningTeamNames']) &&
+             data.winningTeamIds is list && data.winningTeamIds.size() <= 50 &&
+             data.winningTeamNames is list && data.winningTeamNames.size() <= 50 && (
+               (data.status == 'CAPTURED' &&
+                data.winnerSide == 'ONI' &&
+                data.winningTeamIds.size() == 0 &&
+                data.winningTeamNames.size() == 0) ||
+               (data.status == 'CANCELLED' &&
+                data.winnerSide == 'ABORTED' &&
+                data.winningTeamIds.size() == 0 &&
+                data.winningTeamNames.size() == 0) ||
+               (data.status == 'TIME_OVER' && (
+                 (data.winnerSide == 'RUNNER' &&
+                  data.winningTeamIds.size() >= 1 &&
+                  data.winningTeamIds.size() == data.winningTeamNames.size()) ||
+                 (data.winnerSide in ['ONI', 'ABORTED'] &&
+                  data.winningTeamIds.size() == 0 &&
+                  data.winningTeamNames.size() == 0)
+               ))
+             );
+    }
+
+    function isValidGame(data) {
+      return isValidGameFields(data) && isValidRulesMap(data.rules);
+    }
+
+    function isValidMember(data, uid) {
+      return data.keys().hasAll([
+               'uid', 'displayName', 'role', 'isReady', 'isHost',
+               'gpsConsentGranted', 'currentStationName', 'mapX', 'mapY',
+               'latitude', 'longitude', 'routeColorHex', 'joinedAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'uid', 'displayName', 'profileImage', 'role', 'teamId',
+               'isReady', 'isHost', 'gpsConsentGranted', 'currentStationName',
+               'mapX', 'mapY', 'latitude', 'longitude', 'routeColorHex',
+               'gpsConsentUpdatedAt', 'lastLocationPublishedAt',
+               'joinedAt', 'updatedAt'
+             ]) &&
+             isValidId(data.uid) && data.uid == uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40 &&
+             (!('profileImage' in data) || data.profileImage == null || (data.profileImage is string && data.profileImage.size() <= 500)) &&
+             data.role in ['ONI', 'RUNNER'] &&
+             (!('teamId' in data) || data.teamId == null || (data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 64)) &&
+             data.isReady is bool &&
+             data.isHost is bool &&
+             data.gpsConsentGranted is bool &&
+             data.currentStationName is string && data.currentStationName.size() >= 1 && data.currentStationName.size() <= 40 &&
+             data.mapX is number && data.mapX >= 0.0 && data.mapX <= 1.0 &&
+             data.mapY is number && data.mapY >= 0.0 && data.mapY <= 1.0 &&
+             data.latitude is number &&
+             data.longitude is number &&
+             data.routeColorHex is int &&
+             (!('gpsConsentUpdatedAt' in data) || data.gpsConsentUpdatedAt == null || (data.gpsConsentUpdatedAt is timestamp && data.gpsConsentUpdatedAt <= request.time)) &&
+             (!('lastLocationPublishedAt' in data) || data.lastLocationPublishedAt == null || (data.lastLocationPublishedAt is timestamp && data.lastLocationPublishedAt <= request.time)) &&
+             data.joinedAt is timestamp && data.joinedAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTeam(data, gameId, teamId) {
+      return data.keys().hasAll(['teamId', 'gameId', 'teamName', 'role', 'memberUids', 'status', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly([
+               'teamId', 'gameId', 'teamName', 'role', 'memberUids', 'status',
+               'captureRequestStatus', 'captureRequestedByUid', 'captureRequestedByName',
+               'captureRequestedAt', 'capturedConfirmedByUid', 'capturedAt',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.teamId) && data.teamId == teamId &&
+             isValidId(data.gameId) && data.gameId == gameId &&
+             data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 40 &&
+             data.role in ['ONI', 'RUNNER'] &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 100 &&
+             data.memberUids[0] is string &&
+             data.status in ['ACTIVE', 'CAPTURED'] &&
+             (!('captureRequestStatus' in data) || data.captureRequestStatus in ['NONE', 'PENDING', 'CONFIRMED']) &&
+             (!('captureRequestedByUid' in data) || data.captureRequestedByUid == null || isValidId(data.captureRequestedByUid)) &&
+             (!('captureRequestedByName' in data) || data.captureRequestedByName == null || (data.captureRequestedByName is string && data.captureRequestedByName.size() >= 1 && data.captureRequestedByName.size() <= 40)) &&
+             (!('captureRequestedAt' in data) || data.captureRequestedAt == null || (data.captureRequestedAt is timestamp && data.captureRequestedAt <= request.time)) &&
+             (!('capturedConfirmedByUid' in data) || data.capturedConfirmedByUid == null || isValidId(data.capturedConfirmedByUid)) &&
+             (!('capturedAt' in data) || data.capturedAt == null || (data.capturedAt is timestamp && data.capturedAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGpsLog(data, gameId, logId) {
+      return data.keys().hasAll([
+               'logId', 'gameId', 'uid', 'playerName', 'role', 'gpsConsentGranted',
+               'latitude', 'longitude', 'accuracyMeters', 'recordedAtMillis',
+               'recordedAt', 'syncedAt', 'isWeakSignal'
+             ]) &&
+             data.keys().hasOnly([
+               'logId', 'gameId', 'uid', 'playerName', 'teamId', 'role', 'gpsConsentGranted',
+               'latitude', 'longitude', 'accuracyMeters', 'altitudeMeters', 'speedMps',
+               'bearingDegrees', 'recordedAtMillis', 'recordedAt', 'syncedAt', 'isWeakSignal'
+             ]) &&
+             isValidId(data.logId) && data.logId == logId &&
+             isValidId(data.gameId) && data.gameId == gameId &&
+             isValidId(data.uid) &&
+             data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 40 &&
+             (!('teamId' in data) || data.teamId == null || (data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 64)) &&
+             data.role in ['ONI', 'RUNNER'] &&
+             data.gpsConsentGranted is bool &&
+             data.latitude is number && data.latitude >= -85.0 && data.latitude <= 85.0 &&
+             data.longitude is number && data.longitude >= -180.0 && data.longitude <= 180.0 &&
+             data.accuracyMeters is number && data.accuracyMeters >= 0.0 &&
+             (!('altitudeMeters' in data) || data.altitudeMeters == null || data.altitudeMeters is number) &&
+             (!('speedMps' in data) || data.speedMps == null || data.speedMps is number) &&
+             (!('bearingDegrees' in data) || data.bearingDegrees == null || data.bearingDegrees is number) &&
+             data.recordedAtMillis is int && data.recordedAtMillis > 0 &&
+             data.recordedAt is timestamp &&
+             data.syncedAt is timestamp && data.syncedAt <= request.time &&
+             data.isWeakSignal is bool;
+    }
+
+    function isValidCaptureEvent(data, gameId, eventId) {
+      return data.keys().hasAll([
+               'eventId', 'gameId', 'teamId', 'capturedMemberUids', 'capturedAt', 'capturedByUid', 'confirmedByUid'
+             ]) &&
+             data.keys().hasOnly([
+               'eventId', 'gameId', 'teamId', 'capturedMemberUids', 'capturedAt', 'capturedByUid', 'confirmedByUid'
+             ]) &&
+             isValidId(data.eventId) && data.eventId == eventId &&
+             isValidId(data.gameId) && data.gameId == gameId &&
+             data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 64 &&
+             data.capturedMemberUids is list && data.capturedMemberUids.size() >= 1 && data.capturedMemberUids.size() <= 100 &&
+             data.capturedMemberUids[0] is string &&
+             data.capturedAt is timestamp && data.capturedAt <= request.time &&
+             isValidId(data.capturedByUid) &&
+             isValidId(data.confirmedByUid);
+    }
+
+    function isValidPublishedLocation(data, gameId, uid) {
+      return data.keys().hasAll([
+               'gameId', 'teamId', 'teamName', 'uid', 'displayName',
+               'nearStationName', 'latitude', 'longitude', 'accuracyMeters',
+               'fixRecordedAt', 'publishedAt', 'isDelayedFallback'
+             ]) &&
+             data.keys().hasOnly([
+               'gameId', 'teamId', 'teamName', 'uid', 'displayName',
+               'nearStationName', 'latitude', 'longitude', 'accuracyMeters',
+               'fixRecordedAt', 'publishedAt', 'isDelayedFallback'
+             ]) &&
+             isValidId(data.gameId) && data.gameId == gameId &&
+             data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 64 &&
+             data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 60 &&
+             isValidId(data.uid) && data.uid == uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40 &&
+             data.nearStationName is string && data.nearStationName.size() >= 1 && data.nearStationName.size() <= 60 &&
+             data.latitude is number && data.latitude >= -85.0 && data.latitude <= 85.0 &&
+             data.longitude is number && data.longitude >= -180.0 && data.longitude <= 180.0 &&
+             !(data.latitude == 0.0 && data.longitude == 0.0) &&
+             data.accuracyMeters is number && data.accuracyMeters >= 0.0 &&
+             data.isDelayedFallback is bool &&
+             data.fixRecordedAt is timestamp &&
+             data.fixRecordedAt.toMillis() <= request.time.toMillis() + 60000 &&
+             (
+               (!data.isDelayedFallback && request.time.toMillis() - data.fixRecordedAt.toMillis() <= 180000) ||
+               (data.isDelayedFallback &&
+                ('actualStartedAt' in gameDoc(gameId)) &&
+                gameDoc(gameId).actualStartedAt is timestamp &&
+                data.fixRecordedAt.toMillis() >= gameDoc(gameId).actualStartedAt.toMillis() - 300000)
+             ) &&
+             data.publishedAt is timestamp &&
+             data.publishedAt <= request.time &&
+             request.time.toMillis() - data.publishedAt.toMillis() <= 30000;
+    }
+
+    function isValidTeamLiveLocation(data, gameId, uid) {
+      return data.keys().hasAll([
+               'uid', 'gameId', 'displayName', 'teamId', 'role',
+               'latitude', 'longitude', 'accuracyMeters', 'recordedAtMillis', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'uid', 'gameId', 'displayName', 'teamId', 'role',
+               'latitude', 'longitude', 'accuracyMeters', 'recordedAtMillis', 'updatedAt'
+             ]) &&
+             isValidId(data.uid) && data.uid == uid &&
+             isValidId(data.gameId) && data.gameId == gameId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40 &&
+             data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 64 &&
+             data.role == 'RUNNER' &&
+             data.latitude is number && data.latitude >= -85.0 && data.latitude <= 85.0 &&
+             data.longitude is number && data.longitude >= -180.0 && data.longitude <= 180.0 &&
+             data.accuracyMeters is number && data.accuracyMeters >= 0.0 &&
+             data.recordedAtMillis is int && data.recordedAtMillis > 0 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // --- COLLECTION RULES ---
+
+    match /users/{uid} {
+      allow get, list: if isOwner(uid);
+      allow create: if isSignedIn() &&
+                       isValidId(uid) &&
+                       request.auth.uid == uid &&
+                       isValidUserProfile(incoming(), uid);
+      allow update: if isSignedIn() &&
+                       isValidId(uid) &&
+                       request.auth.uid == uid &&
+                       isValidUserProfile(incoming(), uid) &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'profileImage', 'updatedAt']);
+      allow delete: if isOwner(uid);
+    }
+
+    match /joinCodes/{joinCode} {
+      // Exact 6-digit lookup only; listing or enumerating codes is forbidden
+      allow get: if isSignedIn() && isValidJoinCode(joinCode);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidJoinCode(joinCode) &&
+                       isValidJoinCodeDoc(incoming()) &&
+                       incoming().hostUid == request.auth.uid &&
+                       incoming().status == 'LOBBY' &&
+                       incoming().memberCount == 1 &&
+                       getAfter(/databases/$(database)/documents/games/$(incoming().gameId)).data.createdByUid == request.auth.uid &&
+                       getAfter(/databases/$(database)/documents/games/$(incoming().gameId)).data.joinCode == joinCode;
+
+      allow update: if isSignedIn() &&
+                       isValidJoinCode(joinCode) &&
+                       isValidJoinCodeDoc(incoming()) &&
+                       incoming().gameId == existing().gameId &&
+                       incoming().hostUid == existing().hostUid &&
+                       incoming().createdAt == existing().createdAt && (
+                         // Host syncing lobby settings / start / cancel status
+                         (existing().hostUid == request.auth.uid &&
+                          existing().status in ['LOBBY', 'READY', 'RUNNING'] &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'maxPlayers', 'memberCount', 'updatedAt'])) ||
+                         // Participant join/leave counter update synced with /games/{gameId}
+                         (existing().status in ['LOBBY', 'READY'] &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberCount', 'updatedAt']) &&
+                          incoming().memberCount == getAfter(/databases/$(database)/documents/games/$(existing().gameId)).data.memberCount) ||
+                         // Target runner confirms last active runner team capture and marks game CAPTURED
+                         (existing().status == 'RUNNING' &&
+                          incoming().status == 'CAPTURED' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                          canRunnerConfirmLastTeamCapture(existing().gameId) &&
+                          getAfter(/databases/$(database)/documents/games/$(existing().gameId)).data.status == 'CAPTURED') ||
+                         // Any game member transitions TIME_OVER once server time reaches scheduled endAt
+                         (existing().status == 'RUNNING' &&
+                          incoming().status == 'TIME_OVER' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                          isGameMember(existing().gameId) &&
+                          request.time >= gameDoc(existing().gameId).endAt &&
+                          getAfter(/databases/$(database)/documents/games/$(existing().gameId)).data.status == 'TIME_OVER')
+                       );
+
+      allow delete: if false;
+    }
+
+    match /games/{gameId} {
+      allow get: if isSignedIn() && isValidId(gameId) && (request.auth.uid in existing().memberUids);
+      allow list: if isSignedIn() && (request.auth.uid in existing().memberUids);
+
+      allow create: if isSignedIn() &&
+                       isValidId(gameId) &&
+                       isValidGame(incoming()) &&
+                       incoming().createdByUid == request.auth.uid &&
+                       incoming().status == 'LOBBY' &&
+                       incoming().memberCount == 1 &&
+                       incoming().memberUids.size() == 1 &&
+                       incoming().memberUids[0] == request.auth.uid &&
+                       existsAfter(/databases/$(database)/documents/games/$(gameId)/members/$(request.auth.uid)) &&
+                       existsAfter(/databases/$(database)/documents/joinCodes/$(incoming().joinCode));
+
+      allow update: if isSignedIn() &&
+                       isValidId(gameId) &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time && (
+                         (existing().status == 'RUNNING' && canUpdateRunningGame(gameId)) ||
+                         (existing().status in ['LOBBY', 'READY'] && (
+                           canJoinOrLeaveLobbyGame(gameId) ||
+                           canHostEditOrStartLobbyGame()
+                         ))
+                       );
+
+      function canJoinOrLeaveLobbyGame(gameId) {
+        return incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberCount', 'updatedAt']) &&
+               incoming().memberUids is list && (
+                 (!(request.auth.uid in existing().memberUids) &&
+                  existing().memberCount < existing().maxPlayers &&
+                  incoming().memberUids.hasAll(existing().memberUids) &&
+                  request.auth.uid in incoming().memberUids &&
+                  incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+                  incoming().memberCount == existing().memberCount + 1 &&
+                  existsAfter(/databases/$(database)/documents/games/$(gameId)/members/$(request.auth.uid))) ||
+                 (request.auth.uid in existing().memberUids &&
+                  request.auth.uid != existing().createdByUid &&
+                  !(request.auth.uid in incoming().memberUids) &&
+                  incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+                  incoming().memberCount == existing().memberCount - 1 &&
+                  !existsAfter(/databases/$(database)/documents/games/$(gameId)/members/$(request.auth.uid)))
+               );
+      }
+
+      function canHostEditOrStartLobbyGame() {
+        return existing().createdByUid == request.auth.uid && (
+                 (incoming().status in ['LOBBY', 'READY', 'CANCELLED'] &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'gameName', 'areaLabel', 'startAt', 'endAt',
+                    'maxPlayers', 'oniCount', 'runnerCount',
+                    'roleAssignmentMode', 'teamFormationMode',
+                    'autoOniTeamCount', 'autoRunnerTeamCount',
+                    'rules', 'status', 'updatedAt'
+                  ]) &&
+                  incoming().gameName is string && incoming().gameName.size() >= 1 &&
+                  incoming().areaLabel is string && incoming().areaLabel.size() >= 1 &&
+                  incoming().startAt is timestamp && incoming().endAt is timestamp && incoming().endAt > incoming().startAt &&
+                  incoming().maxPlayers is int && incoming().maxPlayers >= existing().memberCount && incoming().maxPlayers <= 100 &&
+                  incoming().rules is map &&
+                  incoming().rules.publishMethod == 'SNAPSHOT_INTERVAL' &&
+                  incoming().rules.publishIntervalMinutes is int &&
+                  incoming().rules.publishIntervalMinutes >= 1 &&
+                  incoming().rules.publishIntervalMinutes <= 10080) ||
+                 (existing().memberCount >= 2 &&
+                  incoming().status == 'RUNNING' &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'status', 'actualStartedAt', 'oniCount', 'runnerCount', 'updatedAt'
+                  ]) &&
+                  incoming().actualStartedAt is timestamp && incoming().actualStartedAt <= request.time &&
+                  incoming().oniCount is int && incoming().oniCount >= 1 &&
+                  incoming().runnerCount is int && incoming().runnerCount >= 1)
+               );
+      }
+
+      function canUpdateRunningGame(gameId) {
+        return incoming().diff(existing()).affectedKeys().hasOnly([
+                 'status', 'winnerSide', 'winningTeamIds', 'winningTeamNames', 'updatedAt'
+               ]) &&
+               isValidGameResultPayload(incoming()) && (
+                 (existing().createdByUid == request.auth.uid && incoming().status in ['TIME_OVER', 'CANCELLED']) ||
+                 (request.auth.uid in existing().memberUids && incoming().status == 'TIME_OVER' && request.time >= existing().endAt) ||
+                 (incoming().status == 'CAPTURED' && canRunnerConfirmLastTeamCapture(gameId))
+               );
+      }
+
+      allow delete: if false;
+
+      match /members/{uid} {
+        allow get: if isSignedIn() && isValidId(gameId) && isValidId(uid) &&
+                      (request.auth.uid == uid || isGameMember(gameId));
+        allow list: if isSignedIn() && isValidId(gameId) && isGameMember(gameId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(uid) &&
+                         request.auth.uid == uid &&
+                         isValidMember(incoming(), uid) &&
+                         gameAfterDoc(gameId).status in ['LOBBY', 'READY'] &&
+                         uid in gameAfterDoc(gameId).memberUids &&
+                         incoming().isHost == (gameAfterDoc(gameId).createdByUid == uid) &&
+                         (incoming().isHost || incoming().role == 'RUNNER');
+
+        allow update: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(uid) &&
+                         isValidMember(incoming(), uid) &&
+                         isGameMember(gameId) &&
+                         incoming().uid == existing().uid &&
+                         incoming().isHost == existing().isHost &&
+                         incoming().joinedAt == existing().joinedAt && (
+                           // Self updates own ready/profile in LOBBY (cannot change own role or bypass team assignment)
+                           (gameDoc(gameId).status in ['LOBBY', 'READY'] &&
+                            request.auth.uid == uid &&
+                            incoming().role == existing().role &&
+                            incoming().get('teamId', null) == existing().get('teamId', null) &&
+                            incoming().gpsConsentGranted == existing().gpsConsentGranted &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['isReady', 'displayName', 'profileImage', 'updatedAt'])) ||
+                           // Host updates participant role/teamId and resets isReady on team reassignment
+                           (gameDoc(gameId).status in ['LOBBY', 'READY'] &&
+                            isGameHost(gameId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'teamId', 'isReady', 'updatedAt'])) ||
+                           // Self updates own gpsConsentGranted in LOBBY/READY/RUNNING (records server timestamp for re-consent isolation)
+                           (gameDoc(gameId).status in ['LOBBY', 'READY', 'RUNNING'] &&
+                            request.auth.uid == uid &&
+                            incoming().role == existing().role &&
+                            incoming().get('teamId', null) == existing().get('teamId', null) &&
+                            incoming().isReady == existing().isReady &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['gpsConsentGranted', 'gpsConsentUpdatedAt', 'updatedAt']) &&
+                            incoming().gpsConsentUpdatedAt is timestamp &&
+                            incoming().gpsConsentUpdatedAt <= request.time) ||
+                           // Self updates own lastLocationPublishedAt when publishing snapshot during RUNNING
+                           (gameDoc(gameId).status == 'RUNNING' &&
+                            request.auth.uid == uid &&
+                            incoming().role == existing().role &&
+                            incoming().get('teamId', null) == existing().get('teamId', null) &&
+                            incoming().isReady == existing().isReady &&
+                            incoming().gpsConsentGranted == existing().gpsConsentGranted &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['lastLocationPublishedAt', 'updatedAt']) &&
+                            incoming().lastLocationPublishedAt is timestamp &&
+                            incoming().lastLocationPublishedAt <= request.time)
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(uid) &&
+                         request.auth.uid == uid &&
+                         !existing().isHost &&
+                         gameDoc(gameId).status in ['LOBBY', 'READY'];
+      }
+
+      match /teams/{teamId} {
+        allow get: if isSignedIn() && isValidId(gameId) && isValidId(teamId) && isGameMember(gameId);
+        allow list: if isSignedIn() && isValidId(gameId) && isGameMember(gameId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(teamId) &&
+                         isValidTeam(incoming(), gameId, teamId) &&
+                         isGameHost(gameId) &&
+                         gameDoc(gameId).status in ['LOBBY', 'READY'];
+
+        allow update: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(teamId) &&
+                         isValidTeam(incoming(), gameId, teamId) &&
+                         canUpdateTeamDoc(gameId);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(teamId) &&
+                         isGameMember(gameId) &&
+                         gameDoc(gameId).status in ['LOBBY', 'READY'] && (
+                           isGameHost(gameId) ||
+                           (request.auth.uid in existing().memberUids && existing().memberUids.size() == 1)
+                         );
+      }
+
+      function canUpdateTeamDoc(gameId) {
+        let uid = request.auth.uid;
+        let gamePath = /databases/$(database)/documents/games/$(gameId);
+        let game = get(gamePath).data;
+        let memberPath = /databases/$(database)/documents/games/$(gameId)/members/$(uid);
+        let inLobby = game.status in ['LOBBY', 'READY'];
+        let isRunning = game.status == 'RUNNING';
+        return exists(gamePath) &&
+               uid in game.memberUids && (
+                 (inLobby && (
+                   game.createdByUid == uid ||
+                   (uid in existing().memberUids &&
+                    !(uid in incoming().memberUids) &&
+                    incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+                 )) ||
+                 // Action A: Oni sends capture confirmation request (NONE -> PENDING) without marking CAPTURED
+                 (isRunning &&
+                  existing().role == 'RUNNER' &&
+                  existing().status == 'ACTIVE' &&
+                  existing().get('captureRequestStatus', 'NONE') == 'NONE' &&
+                  incoming().status == 'ACTIVE' &&
+                  incoming().get('captureRequestStatus', 'NONE') == 'PENDING' &&
+                  incoming().get('captureRequestedByUid', null) == uid &&
+                  incoming().get('captureRequestedByName', null) is string &&
+                  incoming().captureRequestedByName.size() >= 1 &&
+                  incoming().captureRequestedByName.size() <= 40 &&
+                  incoming().get('captureRequestedAt', null) is timestamp &&
+                  incoming().captureRequestedAt <= request.time &&
+                  incoming().teamId == existing().teamId &&
+                  incoming().gameId == existing().gameId &&
+                  incoming().teamName == existing().teamName &&
+                  incoming().role == existing().role &&
+                  incoming().memberUids == existing().memberUids &&
+                  incoming().createdAt == existing().createdAt &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'captureRequestStatus', 'captureRequestedByUid', 'captureRequestedByName',
+                    'captureRequestedAt', 'updatedAt'
+                  ]) &&
+                  exists(memberPath) &&
+                  get(memberPath).data.role == 'ONI') ||
+                 // Action B: Target runner team member confirms capture (PENDING -> CONFIRMED, ACTIVE -> CAPTURED)
+                 (isRunning &&
+                  existing().role == 'RUNNER' &&
+                  existing().status == 'ACTIVE' &&
+                  existing().get('captureRequestStatus', 'NONE') == 'PENDING' &&
+                  uid in existing().memberUids &&
+                  incoming().status == 'CAPTURED' &&
+                  incoming().get('captureRequestStatus', 'NONE') == 'CONFIRMED' &&
+                  incoming().get('capturedConfirmedByUid', null) == uid &&
+                  incoming().get('capturedAt', null) is timestamp &&
+                  incoming().capturedAt <= request.time &&
+                  incoming().teamId == existing().teamId &&
+                  incoming().gameId == existing().gameId &&
+                  incoming().teamName == existing().teamName &&
+                  incoming().role == existing().role &&
+                  incoming().memberUids == existing().memberUids &&
+                  incoming().createdAt == existing().createdAt &&
+                  incoming().get('captureRequestedByUid', null) == existing().get('captureRequestedByUid', null) &&
+                  incoming().get('captureRequestedByName', null) == existing().get('captureRequestedByName', null) &&
+                  incoming().get('captureRequestedAt', null) == existing().get('captureRequestedAt', null) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'status', 'captureRequestStatus', 'capturedConfirmedByUid', 'capturedAt', 'updatedAt'
+                  ]) &&
+                  exists(memberPath) &&
+                  get(memberPath).data.role == 'RUNNER')
+               );
+      }
+
+      match /captureEvents/{eventId} {
+        allow get, list: if isSignedIn() && isValidId(gameId) && isGameMember(gameId);
+        allow create: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(eventId) &&
+                         incoming().confirmedByUid == request.auth.uid &&
+                         isValidCaptureEvent(incoming(), gameId, eventId) &&
+                         canCreateCaptureEvent(gameId);
+        allow update, delete: if false;
+      }
+
+      function canCreateCaptureEvent(gameId) {
+        let uid = request.auth.uid;
+        let gamePath = /databases/$(database)/documents/games/$(gameId);
+        let memberPath = /databases/$(database)/documents/games/$(gameId)/members/$(uid);
+        let teamPath = /databases/$(database)/documents/games/$(gameId)/teams/$(incoming().teamId);
+        let teamBefore = get(teamPath).data;
+        let teamAfter = getAfter(teamPath).data;
+        return exists(gamePath) &&
+               uid in get(gamePath).data.memberUids &&
+               get(gamePath).data.status == 'RUNNING' &&
+               exists(memberPath) &&
+               get(memberPath).data.role == 'RUNNER' &&
+               exists(teamPath) &&
+               teamBefore.role == 'RUNNER' &&
+               teamBefore.status == 'ACTIVE' &&
+               teamBefore.get('captureRequestStatus', 'NONE') == 'PENDING' &&
+               uid in teamBefore.memberUids &&
+               teamAfter.status == 'CAPTURED' &&
+               teamAfter.captureRequestStatus == 'CONFIRMED';
+      }
+
+      match /gpsLogs/{logId} {
+        // 進行中は本人のみ閲覧可（鬼が逃走者のリアルタイムGPSログを閲覧不可）。終了後は位置共有同意済みの経路のみ閲覧可。
+        allow get, list: if isSignedIn() &&
+                             isValidId(gameId) &&
+                             isGameMember(gameId) && (
+                               resource.data.uid == request.auth.uid ||
+                               (gameDoc(gameId).status in ['CAPTURED', 'TIME_OVER', 'CANCELLED'] &&
+                                resource.data.gpsConsentGranted == true)
+                             );
+
+        allow create: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(logId) &&
+                         isGameMember(gameId) &&
+                         gameDoc(gameId).status in ['RUNNING', 'CAPTURED', 'TIME_OVER'] &&
+                         incoming().uid == request.auth.uid &&
+                         isValidGpsLog(incoming(), gameId, logId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(logId) &&
+                         isGameMember(gameId) &&
+                         gameDoc(gameId).status in ['RUNNING', 'CAPTURED', 'TIME_OVER'] &&
+                         existing().uid == request.auth.uid &&
+                         incoming().uid == existing().uid &&
+                         incoming().logId == existing().logId &&
+                         incoming().gameId == existing().gameId &&
+                         isValidGpsLog(incoming(), gameId, logId);
+
+        allow delete: if false;
+      }
+
+      match /publishedLocations/{uid} {
+        // 公開位置は鬼（ACTIVEな逃走者チーム・同意済み・再同意後公開済み・進行中のみ）または本人（自分のpublishedAt確認用）のみ取得可。コレクション一覧取得は全面禁止。
+        allow get: if isSignedIn() &&
+                      isValidId(gameId) &&
+                      isValidId(uid) &&
+                      isGameMember(gameId) &&
+                      isMemberDocExists(gameId, request.auth.uid) &&
+                      isMemberDocExists(gameId, uid) && (
+                        (request.auth.uid == uid &&
+                         memberDoc(gameId, request.auth.uid).role == 'RUNNER') ||
+                        (memberDoc(gameId, request.auth.uid).role == 'ONI' &&
+                         gameDoc(gameId).status == 'RUNNING' &&
+                         memberDoc(gameId, uid).role == 'RUNNER' &&
+                         memberDoc(gameId, uid).gpsConsentGranted == true &&
+                         ('teamId' in memberDoc(gameId, uid)) &&
+                         memberDoc(gameId, uid).teamId != null &&
+                         isTeamDocExists(gameId, memberDoc(gameId, uid).teamId) &&
+                         teamDoc(gameId, memberDoc(gameId, uid).teamId).role == 'RUNNER' &&
+                         teamDoc(gameId, memberDoc(gameId, uid).teamId).status == 'ACTIVE' &&
+                         (resource == null || (
+                           resource.data.teamId == memberDoc(gameId, uid).teamId &&
+                           (!('gpsConsentUpdatedAt' in memberDoc(gameId, uid)) ||
+                            memberDoc(gameId, uid).gpsConsentUpdatedAt == null ||
+                            resource.data.publishedAt >= memberDoc(gameId, uid).gpsConsentUpdatedAt)
+                         )))
+                      );
+
+        allow list: if false;
+
+        // 初回公開は actualStartedAt から公開間隔経過後・かつ gpsConsentGranted == true のみ許可
+        allow create: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(uid) &&
+                         request.auth.uid == uid &&
+                         isValidPublishedLocation(incoming(), gameId, uid) &&
+                         isGameMember(gameId) &&
+                         gameDoc(gameId).status == 'RUNNING' &&
+                         ('actualStartedAt' in gameDoc(gameId)) &&
+                         gameDoc(gameId).actualStartedAt is timestamp &&
+                         request.time.toMillis() - gameDoc(gameId).actualStartedAt.toMillis() >= gameDoc(gameId).rules.publishIntervalMinutes * 60000 &&
+                         isMemberDocExists(gameId, uid) &&
+                         memberDoc(gameId, uid).role == 'RUNNER' &&
+                         memberDoc(gameId, uid).gpsConsentGranted == true &&
+                         ('teamId' in memberDoc(gameId, uid)) &&
+                         memberDoc(gameId, uid).teamId != null &&
+                         incoming().teamId == memberDoc(gameId, uid).teamId &&
+                         isTeamDocExists(gameId, incoming().teamId) &&
+                         teamDoc(gameId, incoming().teamId).role == 'RUNNER' &&
+                         teamDoc(gameId, incoming().teamId).status == 'ACTIVE' &&
+                         uid in teamDoc(gameId, incoming().teamId).memberUids;
+
+        // 2回目以降は Firestore 上の既存 publishedAt から公開間隔経過後・または遅延フォールバックからの最新復帰時のみ許可
+        allow update: if isSignedIn() &&
+                         isValidId(gameId) &&
+                         isValidId(uid) &&
+                         request.auth.uid == uid &&
+                         isValidPublishedLocation(incoming(), gameId, uid) &&
+                         incoming().uid == existing().uid &&
+                         incoming().gameId == existing().gameId &&
+                         isGameMember(gameId) &&
+                         gameDoc(gameId).status == 'RUNNING' &&
+                         (
+                           request.time.toMillis() - existing().publishedAt.toMillis() >= gameDoc(gameId).rules.publishIntervalMinutes * 60000 ||
+                           (existing().isDelayedFallback == true &&
+                            incoming().isDelayedFallback == false &&
+                            incoming().fixRecordedAt.toMillis() > existing().publishedAt.toMillis() &&
+                            request.time.toMillis() - incoming().fixRecordedAt.toMillis() <= 180000)
+                         ) &&
+                         isMemberDocExists(gameId, uid) &&
+                         memberDoc(gameId, uid).role == 'RUNNER' &&
+                         memberDoc(gameId, uid).gpsConsentGranted == true &&
+                         ('teamId' in memberDoc(gameId, uid)) &&
+                         memberDoc(gameId, uid).teamId != null &&
+                         incoming().teamId == memberDoc(gameId, uid).teamId &&
+                         isTeamDocExists(gameId, incoming().teamId) &&
+                         teamDoc(gameId, incoming().teamId).role == 'RUNNER' &&
+                         teamDoc(gameId, incoming().teamId).status == 'ACTIVE' &&
+                         uid in teamDoc(gameId, incoming().teamId).memberUids;
+
+        // 削除して再作成する間隔回避を完全に防止
+        allow delete: if false;
+      }
+
+      match /teamLiveLocations/{uid} {
+        // 同じチームIDに所属する逃走者のみ閲覧可（鬼および他チーム逃走者は完全に遮断）
+        allow get, list: if isSignedIn() &&
+                             isValidId(gameId) &&
+                             isGameMember(gameId) &&
+                             isMemberDocExists(gameId, request.auth.uid) &&
+                             memberDoc(gameId, request.auth.uid).role == 'RUNNER' &&
+                             ('teamId' in memberDoc(gameId, request.auth.uid)) &&
+                             memberDoc(gameId, request.auth.uid).teamId != null &&
+                             resource.data.teamId == memberDoc(gameId, request.auth.uid).teamId;
+
+        allow create, update: if isSignedIn() &&
+                                 isValidId(gameId) &&
+                                 isValidId(uid) &&
+                                 request.auth.uid == uid &&
+                                 isGameMember(gameId) &&
+                                 gameDoc(gameId).status == 'RUNNING' &&
+                                 isMemberDocExists(gameId, uid) &&
+                                 memberDoc(gameId, uid).role == 'RUNNER' &&
+                                 ('teamId' in memberDoc(gameId, uid)) &&
+                                 memberDoc(gameId, uid).teamId != null &&
+                                 isValidTeamLiveLocation(incoming(), gameId, uid) &&
+                                 incoming().teamId == memberDoc(gameId, uid).teamId &&
+                                 isTeamDocExists(gameId, incoming().teamId) &&
+                                 teamDoc(gameId, incoming().teamId).status == 'ACTIVE';
+
+        allow delete: if false;
+      }
+    }
+  }
+}

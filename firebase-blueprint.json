@@ -1,0 +1,344 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated player profile persisted under /users/{uid}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Player display name shown in lobbies (1..40 chars)."
+        },
+        "profileImage": {
+          "type": "string",
+          "description": "Optional profile image URL or URI."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on edit (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "JoinCodeIndex": {
+      "title": "JoinCodeIndex",
+      "description": "Minimal exact-get lookup record mapping a 6-digit joinCode to a gameId without exposing game details.",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string" },
+        "hostUid": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["LOBBY", "READY", "RUNNING", "CAPTURED", "TIME_OVER", "CANCELLED"]
+        },
+        "maxPlayers": { "type": "integer" },
+        "memberCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["gameId", "hostUid", "status", "maxPlayers", "memberCount", "createdAt", "updatedAt"]
+    },
+    "Game": {
+      "title": "Game",
+      "description": "Multiplayer TOKYO TAG session metadata, direct startAt/endAt timestamps, team formation mode, and bounded memberUids.",
+      "type": "object",
+      "properties": {
+        "gameName": { "type": "string" },
+        "joinCode": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["LOBBY", "READY", "RUNNING", "CAPTURED", "TIME_OVER", "CANCELLED"]
+        },
+        "areaLabel": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "startAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Scheduled start timestamp (UTC Timestamp, displayed/picked in Asia/Tokyo)."
+        },
+        "endAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Scheduled end timestamp (UTC Timestamp > startAt, displayed/picked in Asia/Tokyo)."
+        },
+        "actualStartedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp recorded when status transitions to RUNNING."
+        },
+        "maxPlayers": {
+          "type": "integer",
+          "description": "Maximum players in lobby (2..100, minimum 1 Oni + 1 Runner)."
+        },
+        "oniCount": { "type": "integer" },
+        "runnerCount": { "type": "integer" },
+        "roleAssignmentMode": {
+          "type": "string",
+          "enum": ["RANDOM", "MANUAL"]
+        },
+        "teamFormationMode": {
+          "type": "string",
+          "enum": ["AUTO", "MANUAL"]
+        },
+        "autoOniTeamCount": { "type": "integer" },
+        "autoRunnerTeamCount": { "type": "integer" },
+        "memberCount": { "type": "integer" },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list (max 100) of participant UIDs."
+        },
+        "winnerSide": {
+          "type": "string",
+          "enum": ["ONI", "RUNNER", "ABORTED"],
+          "description": "Authoritative game winner persisted atomically when status transitions to CAPTURED, TIME_OVER, or CANCELLED."
+        },
+        "winningTeamIds": {
+          "type": "array",
+          "description": "Surviving runner team IDs when winnerSide is RUNNER."
+        },
+        "winningTeamNames": {
+          "type": "array",
+          "description": "Surviving runner team names when winnerSide is RUNNER."
+        },
+        "rules": {
+          "type": "object",
+          "description": "Pre-game flexible rules object separating capture conditions from team formation; locked once status leaves LOBBY/READY."
+        }
+      },
+      "required": [
+        "gameName",
+        "joinCode",
+        "status",
+        "areaLabel",
+        "createdByUid",
+        "createdAt",
+        "updatedAt",
+        "startAt",
+        "endAt",
+        "maxPlayers",
+        "oniCount",
+        "runnerCount",
+        "roleAssignmentMode",
+        "teamFormationMode",
+        "autoOniTeamCount",
+        "autoRunnerTeamCount",
+        "memberCount",
+        "memberUids",
+        "rules"
+      ]
+    },
+    "GameMember": {
+      "title": "GameMember",
+      "description": "Game-scoped player membership, role, team assignment, and ready status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "profileImage": { "type": "string" },
+        "role": { "type": "string", "enum": ["ONI", "RUNNER"] },
+        "teamId": { "type": "string" },
+        "isReady": { "type": "boolean" },
+        "isHost": { "type": "boolean" },
+        "gpsConsentGranted": { "type": "boolean" },
+        "currentStationName": { "type": "string" },
+        "mapX": { "type": "number" },
+        "mapY": { "type": "number" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "routeColorHex": { "type": "integer" },
+        "gpsConsentUpdatedAt": { "type": "string", "format": "date-time" },
+        "lastLocationPublishedAt": { "type": "string", "format": "date-time" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "role",
+        "isReady",
+        "isHost",
+        "gpsConsentGranted",
+        "currentStationName",
+        "mapX",
+        "mapY",
+        "latitude",
+        "longitude",
+        "routeColorHex",
+        "joinedAt",
+        "updatedAt"
+      ]
+    },
+    "GameTeam": {
+      "title": "GameTeam",
+      "description": "Flexible Oni or Runner team grouping inside a game (1 to 100 members per team, multiple teams per role).",
+      "type": "object",
+      "properties": {
+        "teamId": { "type": "string" },
+        "gameId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "role": { "type": "string", "enum": ["ONI", "RUNNER"] },
+        "memberUids": { "type": "array" },
+        "status": { "type": "string", "enum": ["ACTIVE", "CAPTURED"] },
+        "captureRequestStatus": { "type": "string", "enum": ["NONE", "PENDING", "CONFIRMED"] },
+        "captureRequestedByUid": { "type": "string" },
+        "captureRequestedByName": { "type": "string" },
+        "captureRequestedAt": { "type": "string", "format": "date-time" },
+        "capturedConfirmedByUid": { "type": "string" },
+        "capturedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teamId", "gameId", "teamName", "role", "memberUids", "status", "createdAt", "updatedAt"]
+    },
+    "CaptureEvent": {
+      "title": "CaptureEvent",
+      "description": "Team-unit capture event recorded under /games/{gameId}/captureEvents/{eventId} when confirmed by the target Runner team.",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string" },
+        "gameId": { "type": "string" },
+        "teamId": { "type": "string" },
+        "capturedMemberUids": { "type": "array" },
+        "capturedAt": { "type": "string", "format": "date-time" },
+        "capturedByUid": { "type": "string" },
+        "confirmedByUid": { "type": "string" }
+      },
+      "required": ["eventId", "gameId", "teamId", "capturedMemberUids", "capturedAt", "capturedByUid", "confirmedByUid"]
+    },
+    "GpsLog": {
+      "title": "GpsLog",
+      "description": "Player-owned GPS telemetry point stored locally in Room and synced to /games/{gameId}/gpsLogs/{logId}. Isolated from Oni during active play.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string" },
+        "gameId": { "type": "string" },
+        "uid": { "type": "string" },
+        "playerName": { "type": "string" },
+        "teamId": { "type": "string" },
+        "role": { "type": "string", "enum": ["ONI", "RUNNER"] },
+        "gpsConsentGranted": { "type": "boolean" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "altitudeMeters": { "type": "number" },
+        "speedMps": { "type": "number" },
+        "bearingDegrees": { "type": "number" },
+        "recordedAtMillis": { "type": "integer" },
+        "recordedAt": { "type": "string", "format": "date-time" },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "isWeakSignal": { "type": "boolean" }
+      },
+      "required": [
+        "logId", "gameId", "uid", "playerName", "role", "gpsConsentGranted",
+        "latitude", "longitude", "accuracyMeters", "recordedAtMillis",
+        "recordedAt", "syncedAt", "isWeakSignal"
+      ]
+    },
+    "PublishedLocation": {
+      "title": "PublishedLocation",
+      "description": "Latest periodic Runner location document stored per runner UID at /games/{gameId}/publishedLocations/{uid}, readable by active Oni members and owner Runner only.",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string" },
+        "teamId": { "type": "string" },
+        "teamName": { "type": "string" },
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "nearStationName": { "type": "string" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "fixRecordedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Actual acquisition timestamp of the GPS or network location fix (retained if stale in underground/subway zones)."
+        },
+        "publishedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Authoritative server timestamp set via FieldValue.serverTimestamp() when published."
+        },
+        "isDelayedFallback": {
+          "type": "boolean",
+          "description": "True when publishing a retained older fix because no fresh GPS/network fix was available."
+        }
+      },
+      "required": [
+        "gameId", "teamId", "teamName", "uid", "displayName",
+        "nearStationName", "latitude", "longitude", "accuracyMeters",
+        "fixRecordedAt", "publishedAt", "isDelayedFallback"
+      ]
+    },
+    "TeamLiveLocation": {
+      "title": "TeamLiveLocation",
+      "description": "Same-team live Runner coordinate shared exclusively among Runners in the same teamId.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "gameId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "teamId": { "type": "string" },
+        "role": { "type": "string", "enum": ["RUNNER"] },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "recordedAtMillis": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "gameId", "displayName", "teamId", "role",
+        "latitude", "longitude", "accuracyMeters", "recordedAtMillis", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile per Firebase Auth UID."
+    },
+    "/joinCodes/{joinCode}": {
+      "schema": { "$ref": "#/entities/JoinCodeIndex" },
+      "description": "Exact-get 6-digit invite code lookup index (listing disallowed)."
+    },
+    "/games/{gameId}": {
+      "schema": { "$ref": "#/entities/Game" },
+      "description": "Multiplayer game sessions shared exclusively with members."
+    },
+    "/games/{gameId}/members/{uid}": {
+      "schema": { "$ref": "#/entities/GameMember" },
+      "description": "Per-game participant state (roles, teams, ready flags)."
+    },
+    "/games/{gameId}/teams/{teamId}": {
+      "schema": { "$ref": "#/entities/GameTeam" },
+      "description": "Flexible custom Oni and Runner teams (solo or arbitrary group sizes) within a game."
+    },
+    "/games/{gameId}/captureEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/CaptureEvent" },
+      "description": "Team-unit capture event history recorded upon Runner team confirmation during RUNNING games."
+    },
+    "/games/{gameId}/gpsLogs/{logId}": {
+      "schema": { "$ref": "#/entities/GpsLog" },
+      "description": "GPS telemetry logs readable only by owner mid-game and by game members post-game if gpsConsentGranted == true."
+    },
+    "/games/{gameId}/publishedLocations/{uid}": {
+      "schema": { "$ref": "#/entities/PublishedLocation" },
+      "description": "Latest periodic Runner location document per runner UID, readable strictly by ONI for ACTIVE, consented runner teams after latest consent change (and owner UID for interval check)."
+    },
+    "/games/{gameId}/teamLiveLocations/{uid}": {
+      "schema": { "$ref": "#/entities/TeamLiveLocation" },
+      "description": "Live Runner coordinates readable strictly by Runners belonging to the same teamId."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "TOKYO TAG",
+  "description": "公共交通機関を利用しながら複数人で遊ぶ位置情報連動型の都市型鬼ごっこゲームアプリ",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

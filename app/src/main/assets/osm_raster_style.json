@@ -1,0 +1,32 @@
+{
+  "version": 8,
+  "name": "TOKYO TAG OpenStreetMap Raster",
+  "sources": {
+    "osm-raster-tiles": {
+      "type": "raster",
+      "tiles": [
+        "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+      ],
+      "tileSize": 256,
+      "minzoom": 0,
+      "maxzoom": 19,
+      "attribution": "© OpenStreetMap contributors"
+    }
+  },
+  "layers": [
+    {
+      "id": "osm-background",
+      "type": "background",
+      "paint": {
+        "background-color": "#ECEFF4"
+      }
+    },
+    {
+      "id": "osm-raster-layer",
+      "type": "raster",
+      "source": "osm-raster-tiles",
+      "minzoom": 0,
+      "maxzoom": 22
+    }
+  ]
+}
